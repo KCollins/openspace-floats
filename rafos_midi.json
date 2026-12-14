@@ -1,0 +1,30 @@
+[
+  {
+    "type": "CC",
+    "num": "37",
+    "luaTemplate": "openspace.setPropertyValueSingle('Scene.Earth.Renderable.Layers.ColorLayers.ESRI_VIIRS_Combo.Opacity', {VALUE});",
+    "min": "0.0",
+    "max": "1.0"
+  },
+  {
+    "type": "NoteOn",
+    "num": "48",
+    "luaTemplate": "openspace.navigation.flyTo(\"Earth\")",
+    "min": "0.0",
+    "max": "1.0"
+  },
+  {
+    "type": "CC",
+    "num": "39",
+    "luaTemplate": "openspace.setPropertyValueSingle('Scene.Earth.Renderable.Layers.HeightLayers.GEBCO_2026_Bathymetry_DEM.Settings.Multiplier', {VALUE})",
+    "min": "1.0",
+    "max": "20.0"
+  },
+  {
+    "type": "CC",
+    "num": "38",
+    "luaTemplate": "openspace.setPropertyValueSingle('Scene.RAFOS_VerticalScale_Wrapper.Scale.Scale', {1.0, 1.0, {VALUE}});",
+    "min": "0",
+    "max": "20.0"
+  }
+]
