@@ -1,0 +1,113 @@
+local sun = asset.require("scene/solarsystem/sun/transforms")
+local wrapperAsset = asset.require("./BGC_Argo_Wrapper.asset")
+local parentIdentifier = wrapperAsset.BGC_Argo_Wrapper.Identifier
+
+local floatModel = asset.resource({
+    Name = "BGC_5906236 Model Resource",
+    Type = "UrlSynchronization",
+    Identifier = "BGC_5906236_model_res",
+    Url = "https://raw.githubusercontent.com/kcollins/openspace_rafos/master/oceanographic_argo_profiling_float.glb",
+    Version = 1
+})
+
+local floatKeyframes = asset.require("./BGC_5906236_keyframes.asset")
+
+local floatPosition = {
+    Identifier = "FloatPosition_BGC_5906236",
+    Parent = parentIdentifier,
+    TimeFrame = {
+        Type = "TimeFrameInterval",
+        Start = "2020-03-17T23:38:00.00Z",
+        End = "2025-12-20T05:37:50.00Z"
+    },
+    Transform = {
+        Translation = {
+            Type = "TimelineTranslation",
+            Keyframes = floatKeyframes.keyframes
+        }
+    },
+    GUI = {
+        Name = "BGC_5906236 Position",
+        Path = "/Float Tracks/BGC-Argo Floats/BGC_5906236"
+    }
+}
+
+local floatRenderable = {
+    Identifier = "FloatModel_BGC_5906236",
+    Parent = floatPosition.Identifier,
+    TimeFrame = {
+        Type = "TimeFrameInterval",
+        Start = "2020-03-17T23:38:00.00Z",
+        End = "2025-12-20T05:37:50.00Z"
+    },
+    Transform = {
+        Scale = {
+            Type = "StaticScale",
+            Scale = 2500.0
+        }
+    },
+    Renderable = {
+        Type = "RenderableModel",
+        GeometryFile = floatModel .. "oceanographic_argo_profiling_float.glb",
+        LightSources = {
+            sun.LightSource,
+            {
+                Identifier = "Camera",
+                Type = "CameraLightSource",
+                Intensity = 0.6
+            }
+        }
+    },
+    GUI = {
+        Name = "BGC_5906236 Model",
+        Path = "/Float Tracks/BGC-Argo Floats/BGC_5906236"
+    }
+}
+
+local floatTrail = {
+    Identifier = "FloatTrail_BGC_5906236",
+    Parent = parentIdentifier,
+    Renderable = {
+        Type = "RenderableTrailTrajectory",
+        Enabled = true,
+        Translation = {
+            Type = "TimelineTranslation",
+            Keyframes = floatKeyframes.keyframes
+        },
+        Color = { 0.0, 0.85, 0.65 },
+        StartTime = "2020-03-17T23:38:00.00Z",
+        EndTime = "2025-12-20T05:37:50.00Z",
+        SampleInterval = 45430,
+        EnableFade = false
+    },
+    GUI = {
+        Name = "BGC_5906236 Trail",
+        Path = "/Float Tracks/BGC-Argo Floats/BGC_5906236",
+        Focusable = false
+    }
+}
+
+local function jumpTo_BGC_5906236()
+    openspace.time.setTime("2023-02-02T14:37:55.00Z")
+    openspace.setPropertyValueSingle("NavigationHandler.OrbitalNavigator.Anchor", floatPosition.Identifier)
+    openspace.setPropertyValueSingle("NavigationHandler.OrbitalNavigator.RetargetAnchor", nil)
+end
+
+_G["jumpTo_BGC_5906236"] = jumpTo_BGC_5906236
+
+asset.onInitialize(function()
+    openspace.addSceneGraphNode(floatPosition)
+    openspace.addSceneGraphNode(floatRenderable)
+    openspace.addSceneGraphNode(floatTrail)
+end)
+
+asset.onDeinitialize(function()
+    openspace.removeSceneGraphNode(floatTrail)
+    openspace.removeSceneGraphNode(floatRenderable)
+    openspace.removeSceneGraphNode(floatPosition)
+end)
+
+asset.export(floatPosition)
+asset.export(floatRenderable)
+asset.export(floatTrail)
+asset.export("jumpTo", jumpTo_BGC_5906236)

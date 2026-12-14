@@ -1,0 +1,62 @@
+local earthTransforms = asset.require("scene/solarsystem/planets/earth/globe")
+
+-- Parent wrapper anchored at sea level (24.2521 N, -93.4542 E)
+-- Local X = East, Local Y = North, Local Z = Up (Vertical Exaggeration Axis)
+local verticalScaleWrapper = {
+    Identifier = "RAFOS_VerticalScale_Wrapper",
+    Parent = earthTransforms.Earth.Identifier,
+    Transform = {
+        Translation = {
+            Type = "GlobeTranslation",
+            Globe = "Earth",
+            Latitude = 24.252142,
+            Longitude = -93.454228,
+            Altitude = 0.0,
+            UseHeightmap = false
+        },
+        Rotation = {
+            Type = "StaticRotation",
+            Rotation = { 0.9981832494, -0.0602511459, 0.0000000000, 0.0247483350, 0.4100066989, 0.9117466900, -0.0549337829, -0.9100902737, 0.4107529345 }
+        },
+        Scale = {
+            Type = "NonUniformStaticScale",
+            Scale = { 1.0, 1.0, 1.0 }
+        }
+    },
+    GUI = {
+        Name = "Vertical Scale Controller",
+        Path = "/Float Tracks/RAFOS Floats"
+    }
+}
+
+-- Instant, lag-free Lua helper for physical sliders or console commands
+local function setAllFloatsVerticalScale(newScale)
+    if type(newScale) ~= "number" then
+        return
+    end
+    openspace.setPropertyValueSingle(
+        "Scene.RAFOS_VerticalScale_Wrapper.Scale.Scale",
+        { 1.0, 1.0, newScale }
+    )
+end
+
+_G["setAllFloatsVerticalScale"] = setAllFloatsVerticalScale
+
+asset.onInitialize(function()
+    openspace.addSceneGraphNode(verticalScaleWrapper)
+end)
+
+asset.onDeinitialize(function()
+    openspace.removeSceneGraphNode(verticalScaleWrapper)
+end)
+
+asset.export(verticalScaleWrapper)
+asset.export("setAllFloatsVerticalScale", setAllFloatsVerticalScale)
+
+asset.meta = {
+    Name = "RAFOS Vertical Scale Wrapper",
+    Description = [[Provides the local tangent-plane parent node for GPU vertical exaggeration of RAFOS floats.]],
+    Author = "OpenSpace Team",
+    URL = "https://www.openspaceproject.com",
+    License = "MIT license"
+}

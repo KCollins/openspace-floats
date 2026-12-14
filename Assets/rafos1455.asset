@@ -1,0 +1,110 @@
+local sun = asset.require("scene/solarsystem/sun/transforms")
+-- Requiring RAFOS_Wrapper guarantees RAFOS_VerticalScale_Wrapper initializes first
+local wrapperAsset = asset.require("./RAFOS_Wrapper.asset")
+local parentIdentifier = wrapperAsset.RAFOS_VerticalScale_Wrapper.Identifier
+
+-- Define the float model resource
+local floatModel = asset.resource({
+    Name = "rafos1455 Model",
+    Type = "UrlSynchronization",
+    Identifier = "rafos1455_model_res",
+    Url = "https://raw.githubusercontent.com/kcollins/openspace_rafos/master/oceanographic_argo_profiling_float.glb",
+    Version = 1
+})
+
+-- Load local ENU Cartesian keyframes (meters relative to RAFOS_VerticalScale_Wrapper)
+local floatKeyframes = asset.require("./rafos1455_keyframes.asset")
+
+-- Define the float's position inside the scalable tangent-plane frame
+local floatPosition = {
+    Identifier = "FloatPosition_rafos1455",
+    Parent = parentIdentifier,
+    TimeFrame = {
+        Type = "TimeFrameInterval",
+        Start = "2016-10-18T00:00:00.00Z",
+        End = "2018-04-10T16:00:00.00Z"
+    },
+    Transform = {
+        Translation = {
+            Type = "TimelineTranslation",
+            Keyframes = floatKeyframes.keyframes
+        }
+    },
+    GUI = {
+        Name = "rafos1455 Position",
+        Path = "/Float Tracks/RAFOS Floats/rafos1455"
+    }
+}
+
+-- Define the float model to be rendered
+local floatRenderable = {
+    Identifier = "FloatModel_rafos1455",
+    Parent = floatPosition.Identifier,
+    TimeFrame = {
+        Type = "TimeFrameInterval",
+        Start = "2016-10-18T00:00:00.00Z",
+        End = "2018-04-10T16:00:00.00Z"
+    },
+    Transform = {
+        Scale = {
+            Type = "StaticScale",
+            Scale = 1000.0
+        }
+    },
+    Renderable = {
+        Type = "RenderableModel",
+        GeometryFile = floatModel .. "oceanographic_argo_profiling_float.glb",
+        LightSources = {
+            sun.LightSource,
+            {
+                Identifier = "Camera",
+                Type = "CameraLightSource",
+                Intensity = 0.5
+            }
+        }
+    },
+    GUI = {
+        Name = "rafos1455 Model",
+        Path = "/Float Tracks/RAFOS Floats/rafos1455"
+    }
+}
+
+-- Define the trail inside the same scalable tangent-plane frame
+local floatTrail = {
+    Identifier = "FloatTrail_rafos1455",
+    Parent = parentIdentifier,
+    Renderable = {
+        Type = "RenderableTrailTrajectory",
+        Enabled = true,
+        Translation = {
+            Type = "TimelineTranslation",
+            Keyframes = floatKeyframes.keyframes
+        },
+        Color = { 1.0, 0.5, 0.0 },
+        StartTime = "2016-10-18T00:00:00.00Z",
+        EndTime = "2018-04-10T16:00:00.00Z",
+        SampleInterval = 60,
+        EnableFade = true
+    },
+    GUI = {
+        Name = "rafos1455 Trail",
+        Path = "/Float Tracks/RAFOS Floats/rafos1455",
+        Focusable = false
+    }
+}
+
+asset.onInitialize(function()
+    openspace.addSceneGraphNode(floatPosition)
+    openspace.addSceneGraphNode(floatRenderable)
+    openspace.addSceneGraphNode(floatTrail)
+end)
+
+asset.onDeinitialize(function()
+    openspace.removeSceneGraphNode(floatTrail)
+    openspace.removeSceneGraphNode(floatRenderable)
+    openspace.removeSceneGraphNode(floatPosition)
+end)
+
+asset.export(floatPosition)
+asset.export(floatRenderable)
+asset.export(floatTrail)

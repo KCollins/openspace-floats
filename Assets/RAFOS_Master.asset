@@ -1,0 +1,19 @@
+local wrapper = asset.require("./RAFOS_Wrapper.asset")
+
+-- Load all float trajectories (each requires RAFOS_Wrapper.asset so parent initializes first)
+local float_rafos1060 = asset.require("./rafos1060.asset")
+local float_rafos1134 = asset.require("./rafos1134.asset")
+local float_rafos1232 = asset.require("./rafos1232.asset")
+local float_rafos1455 = asset.require("./rafos1455.asset")
+local float_rafos1496 = asset.require("./rafos1496.asset")
+
+asset.export("wrapper", wrapper)
+asset.export("setAllFloatsVerticalScale", wrapper.setAllFloatsVerticalScale)
+
+asset.meta = {
+    Name = "RAFOS Floats Master Loader",
+    Description = [[Loads the RAFOS vertical scale wrapper and all RAFOS float trajectories.]],
+    Author = "OpenSpace Team",
+    URL = "https://www.openspaceproject.com",
+    License = "MIT license"
+}

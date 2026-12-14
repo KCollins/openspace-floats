@@ -1,0 +1,56 @@
+local earthTransforms = asset.require("scene/solarsystem/planets/earth/globe")
+asset.require("scene/solarsystem/planets/earth/ocean/ocean_earth")
+
+local BATHYMETRY_MULT_PROP = "Scene.Earth.Renderable.Layers.HeightLayers.GEBCO_2026_Bathymetry_DEM.Settings.Multiplier"
+local VERTICAL_EMPHASIS = 10.000000
+
+-- Anchor wrapper at WGS84 sea level (-22.6342 N, -107.0720 E)
+local verticalScaleWrapper = {
+    Identifier = "BGC_Argo_Wrapper",
+    Parent = earthTransforms.Earth.Identifier,
+    Transform = {
+        Translation = {
+            Type = "GlobeTranslation",
+            Globe = "Earth",
+            Latitude = -22.634160,
+            Longitude = -107.072020,
+            Altitude = 0.0,
+            UseHeightmap = false
+        },
+        Rotation = {
+            Type = "StaticRotation",
+            Rotation = { 0.9559364947, -0.2935735310, 0.0000000000, -0.1129805063, -0.3678880340, 0.9229809313, -0.2709627710, -0.8823111562, -0.3848456839 }
+        },
+        Scale = {
+            Type = "StaticScale",
+            Scale = 1.0
+        }
+    },
+    GUI = {
+        Name = "BGC-Argo Control Wrapper (10.0x)",
+        Path = "/Float Tracks/BGC-Argo Floats"
+    }
+}
+
+asset.onInitialize(function()
+    openspace.addSceneGraphNode(verticalScaleWrapper)
+    if openspace.hasProperty(BATHYMETRY_MULT_PROP) then
+        openspace.setPropertyValueSingle(BATHYMETRY_MULT_PROP, VERTICAL_EMPHASIS)
+    end
+end)
+
+asset.onDeinitialize(function()
+    if openspace.hasProperty(BATHYMETRY_MULT_PROP) then
+        openspace.setPropertyValueSingle(BATHYMETRY_MULT_PROP, 1.0)
+    end
+    openspace.removeSceneGraphNode(verticalScaleWrapper)
+end)
+
+asset.export(verticalScaleWrapper)
+
+asset.meta = {
+    Name = "BGC Argo Scale Wrapper (Emphasis: 10.0x)",
+    Description = [[Provides WGS84 tangent-plane frame and syncs GEBCO 2026 bathymetry multiplier for real trajectory floats.]],
+    Author = "OpenSpace Team",
+    URL = "https://www.openspaceproject.com"
+}
