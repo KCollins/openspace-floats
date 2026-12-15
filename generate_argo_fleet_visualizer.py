@@ -10,15 +10,15 @@ visualizations from a list of Argo / BGC-Argo WMO IDs (--input floats.txt):
      telemetry step, plus merges BGC variables (Temperature, Salinity, Oxygen,
      Chlorophyll, Nitrate, pH) onto active profile legs (leaving unmeasured
      parking drift as NaN -> rendered in dim gray via NoDataColor).
-  4. Exports two rock-solid OpenSpace v0.22.0 layers in Argo_Fleet_Master.asset:
-       - Argo_Fleet_Color_Breadcrumbs (RenderablePointCloud): single-draw-call
-         GPU point cloud of all floats with time-progressive FadeInDuration so
-         the ocean fills up with color-mapped dots over time, with live GUI
-         switching across Velocity_cms, Depth_m, Temperature_C, Salinity_PSU,
-         Oxygen_umolkg, Chlorophyll_mgm3, Nitrate_umolkg, and pH.
-       - Argo_Fleet_Animated_Wakes (lightweight RenderableTrailTrajectory nodes
-         with ShowFullTrail = false, EnableFade = true, Rendering = "Lines+Points"):
-         renders a live fading trail + head marker behind each moving float.
+  4. Buckets points into chronological time slices (default: 30-day bins) and
+     wraps each slice in OpenSpace's native SceneGraphNode `TimeFrameInterval`
+     (`Start = slice_start`, `End = "2099-01-01T00:00:00.00Z"`):
+       - Jumping before a float's deployment (e.g. 1900) hides all future dots.
+       - Playing forward reveals each slice chronologically so the ocean
+         progressively fills up with color-mapped BGC-Argo dots over time!
+  5. Registers one-click GUI Actions in OpenSpace (`/Argo Fleet/Color Variable`
+     and `/Argo Fleet/Dot Appearance`) to switch variables and dot sizes/opacities
+     simultaneously across all slices.
 """
 
 import argparse
@@ -144,7 +144,7 @@ def _resolve_float_dac(wmo_id: str, timeout: int = 20) -> str:
     url = f"https://argovis-api.colorado.edu/argo?platform={urllib.parse.quote(wmo_id)}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "OpenSpaceFleetGen/2.1", "Accept": "application/json"},
+        headers={"User-Agent": "OpenSpaceFleetGen/2.3", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout, context=get_ssl_context()) as resp:
         profiles = json.loads(resp.read().decode("utf-8"))
@@ -188,7 +188,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
                 url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{nc_name}"
                 dest = data_dir / nc_name
                 try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.1"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.3"})
                     with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                         dest.write_bytes(resp.read())
                         traj_path = dest
@@ -207,7 +207,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
         for d in search_dacs:
             url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{wmo_id}_Sprof.nc"
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.1"})
+                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.3"})
                 with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                     sprof_cached.write_bytes(resp.read())
                     sprof_path = sprof_cached
@@ -483,158 +483,206 @@ def write_colormap_file(output_dir: Path) -> Path:
     return cmap_path
 
 
-def write_wake_keyframes_asset(
-    wakes_dir: Path,
-    wmo_id: str,
-    df: pd.DataFrame,
-    max_wake_keys: int = 800,
-) -> Path:
-    """Write compact keyframes for one float's animated fading wake trail."""
-    sub_df = _extrema_preserving_downsample(df, max_points=max_wake_keys)
-    lines = ["local keyframes = {"]
-    for row in sub_df.itertuples(index=False):
-        iso_t = row.datetime.strftime("%Y-%m-%dT%H:%M:%S")
-        lines.append(
-            f'  ["{iso_t}"] = {{ Type = "StaticTranslation", '
-            f'Position = {{ {row.X:.2f}, {row.Y:.2f}, {row.Z:.2f} }} }},'
-        )
-    lines.append("}")
-    lines.append('asset.export("keyframes", keyframes)')
-    out_path = wakes_dir / f"wake_{wmo_id}_keyframes.asset"
-    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    return out_path
+def write_time_slice_csvs(
+    slices_dir: Path,
+    combined_df: pd.DataFrame,
+    slice_days: int = 30,
+) -> list[tuple[str, str, str]]:
+    """
+    Partition breadcrumbs into chronological bins of `slice_days` and write one
+    CSV per bin. Returns list of (slice_id, rel_csv_path, iso_start_time).
+    """
+    slices_dir.mkdir(parents=True, exist_ok=True)
+    for old in slices_dir.glob("*.csv"):
+        old.unlink()
+
+    export_cols = [
+        "X", "Y", "Z", "wmo_id", "cycle",
+        "Velocity_cms", "Depth_m", "Temperature_C", "Salinity_PSU",
+        "Oxygen_umolkg", "Chlorophyll_mgm3", "Nitrate_umolkg", "pH"
+    ]
+
+    df_sorted = combined_df.sort_values("datetime").reset_index(drop=True)
+    freq = f"{max(1, slice_days)}D"
+    df_sorted["bin_start"] = df_sorted["datetime"].dt.floor(freq)
+
+    slice_entries: list[tuple[str, str, str]] = []
+    for idx, (bin_ts, grp) in enumerate(df_sorted.groupby("bin_start", sort=True)):
+        if grp.empty:
+            continue
+        label = bin_ts.strftime("%Y_%m_%d")
+        slice_id = f"Argo_Slice_{idx:04d}_{label}"
+        csv_name = f"slice_{idx:04d}_{label}.csv"
+        grp[export_cols].to_csv(slices_dir / csv_name, index=False, float_format="%.4f")
+        iso_start = bin_ts.strftime("%Y-%m-%dT%H:%M:%S.00Z")
+        slice_entries.append((slice_id, f"./slices/{csv_name}", iso_start))
+
+    return slice_entries
 
 
 def write_fleet_master_asset(
     output_dir: Path,
-    csv_filename: str,
     cmap_filename: str,
-    float_dfs: list[tuple[str, pd.DataFrame]],
     vertical_emphasis: float,
-    fade_in_days: float,
-    wake_fraction: float,
-    include_animated_wakes: bool,
+    end_horizon_iso: str = "2099-01-01T00:00:00.00Z",
     ocean_asset_path: str | None = "scene/solarsystem/planets/earth/ocean/ocean_earth",
 ) -> Path:
     """
-    Create Argo_Fleet_Master.asset with time-progressive FadeInDuration on
-    RenderablePointCloud (dots appear as each float reaches them and stay
-    visible to fill the ocean over time) + optional animated wake trails.
+    Create Argo_Fleet_Master.asset using OpenSpace's native SceneGraphNode
+    TimeFrameInterval on chronological RenderablePointCloud slices + self-contained
+    GUI Actions (/Argo Fleet/Color Variable and /Argo Fleet/Dot Appearance).
     """
     ocean_req = f'local oceanBathymetry = asset.require("{ocean_asset_path}")\n' if ocean_asset_path else ""
     ocean_exp = 'asset.export("oceanBathymetry", oceanBathymetry)\n' if ocean_asset_path else ""
-    fade_in_sec = max(1.0, fade_in_days * 86400.0)
 
     param_opts_lines = []
     for col_key, _, vmin, vmax in SCALAR_SPECS:
-        param_opts_lines.append(f'                    {{ Key = "{col_key}", Range = {{ {vmin}, {vmax} }} }},')
+        param_opts_lines.append(f'                            {{ Key = "{col_key}", Range = {{ {vmin}, {vmax} }} }},')
     param_opts_block = "\n".join(param_opts_lines)
 
-    wake_req_lines = []
-    wake_node_lines = []
-    wake_init_lines = []
-    wake_deinit_lines = []
-
-    if include_animated_wakes:
-        for idx, (wmo_id, df) in enumerate(float_dfs):
-            t0 = df["datetime"].min().strftime("%Y-%m-%dT%H:%M:%S.00Z")
-            t1 = df["datetime"].max().strftime("%Y-%m-%dT%H:%M:%S.00Z")
-            mission_sec = max(86400.0, (df["datetime"].max() - df["datetime"].min()).total_seconds())
-            sample_int = max(3600, int(mission_sec / 2500))
-            hue_t = (idx % 12) / 12.0
-            r = round(0.15 + 0.80 * abs(np.sin(np.pi * hue_t)), 3)
-            g = round(0.45 + 0.50 * abs(np.cos(np.pi * hue_t)), 3)
-            b = round(0.95 - 0.65 * hue_t, 3)
-
-            wake_req_lines.append(f'local kf_{wmo_id} = asset.require("./wakes/wake_{wmo_id}_keyframes.asset")')
-            wake_node_lines.append(f"""local wake_{wmo_id} = {{
-    Identifier = "ArgoWake_{wmo_id}",
-    Parent = earthTransforms.Earth.Identifier,
-    Renderable = {{
-        Type = "RenderableTrailTrajectory",
-        Enabled = true,
-        Translation = {{
-            Type = "TimelineTranslation",
-            Keyframes = kf_{wmo_id}.keyframes
-        }},
-        Color = {{ {r}, {g}, {b} }},
-        StartTime = "{t0}",
-        EndTime = "{t1}",
-        SampleInterval = {sample_int},
-        ShowFullTrail = false,
-        EnableFade = true,
-        LineLength = {wake_fraction:.4f},
-        LineFadeAmount = 0.85,
-        Rendering = "Lines+Points",
-        LineWidth = 2.0,
-        PointSize = 4,
-        EnableSpline = false
-    }},
-    GUI = {{
-        Name = "Wake {wmo_id}",
-        Path = "/Float Tracks/Global Argo Fleet/Animated Wakes",
-        Focusable = false
-    }}
-}}""")
-            wake_init_lines.append(f"    openspace.addSceneGraphNode(wake_{wmo_id})")
-            wake_deinit_lines.append(f"    openspace.removeSceneGraphNode(wake_{wmo_id})")
-
-    wake_reqs_str = "\n".join(wake_req_lines)
-    wake_nodes_str = "\n\n".join(wake_node_lines)
-    wake_init_str = "\n".join(wake_init_lines)
-    wake_deinit_str = "\n".join(wake_deinit_lines)
-
     master_lua = f"""local earthTransforms = asset.require("scene/solarsystem/planets/earth/globe")
-{ocean_req}{wake_reqs_str}
-
+{ocean_req}
 local BATHYMETRY_MULT_PROP = "Scene.Earth.Renderable.Layers.HeightLayers.GEBCO_2026_Bathymetry_DEM.Settings.Multiplier"
 local VERTICAL_EMPHASIS = {vertical_emphasis:.6f}
+local COLORMAP_FILE = asset.resource("./{cmap_filename}")
+local END_HORIZON = "{end_horizon_iso}"
 
--- 1. GPU Time-Progressive Color-Mapped Breadcrumb Cloud
---    Dots fade in over {fade_in_days:.1f} day(s) as floats reach them and stay visible
---    to fill the ocean over time. Switch Parameter in GUI: Velocity_cms, Depth_m,
---    Temperature_C, Salinity_PSU, Oxygen_umolkg, Chlorophyll_mgm3, Nitrate_umolkg, pH
-local fleetBreadcrumbs = {{
-    Identifier = "Argo_Fleet_Color_Breadcrumbs",
-    Parent = earthTransforms.Earth.Identifier,
-    Renderable = {{
-        Type = "RenderablePointCloud",
-        File = asset.resource("./{csv_filename}"),
-        UseCaching = false,
-        DataMapping = {{
-            X = "X",
-            Y = "Y",
-            Z = "Z",
-            Time = "Time"
-        }},
-        FadeInDuration = {fade_in_sec:.1f},
-        Coloring = {{
-            UseAdditiveBlending = false,
-            ColorMapping = {{
-                File = asset.resource("./{cmap_filename}"),
-                ParameterOptions = {{
-{param_opts_block}
+-- Auto-discover all generated CSV slices in ./slices/
+local sliceFiles = openspace.walkDirectoryFiles(asset.resource("./slices"), false, true) or {{}}
+table.sort(sliceFiles)
+
+local sliceNodes = {{}}
+for i, filepath in ipairs(sliceFiles) do
+    local filename = filepath:match("([^/\\]+)$")
+    local y, m, d = filename:match("slice_%d+_(%d%d%d%d)_(%d%d)_(%d%d)%.csv")
+    if y and m and d then
+        local sliceId = string.format("Argo_Slice_%04d_%s_%s_%s", i - 1, y, m, d)
+        local isoStart = string.format("%s-%s-%sT00:00:00.00Z", y, m, d)
+        sliceNodes[#sliceNodes + 1] = {{
+            Identifier = sliceId,
+            Parent = earthTransforms.Earth.Identifier,
+            TimeFrame = {{
+                Type = "TimeFrameInterval",
+                Start = isoStart,
+                End = END_HORIZON
+            }},
+            Renderable = {{
+                Type = "RenderablePointCloud",
+                File = filepath,
+                UseCaching = false,
+                DataMapping = {{
+                    X = "X",
+                    Y = "Y",
+                    Z = "Z"
                 }},
-                NoDataColor = {{ 0.38, 0.40, 0.44, 0.35 }}
+                Coloring = {{
+                    UseAdditiveBlending = false,
+                    ColorMapping = {{
+                        File = COLORMAP_FILE,
+                        ParameterOptions = {{
+{param_opts_block}
+                        }},
+                        NoDataColor = {{ 0.38, 0.40, 0.44, 0.35 }}
+                    }}
+                }},
+                SizeSettings = {{
+                    ScaleExponent = 3.8,
+                    ScaleFactor = 2.0
+                }},
+                Opacity = 0.75
+            }},
+            GUI = {{
+                Name = sliceId,
+                Path = "/Float Tracks/Global Argo Fleet/Time Slices",
+                Focusable = false
             }}
-        }},
-        SizeSettings = {{
-            ScaleExponent = 3.8,
-            ScaleFactor = 2.2
-        }},
-        Opacity = 0.95
+        }}
+    end
+end
+
+local COLOR_ACTIONS = {{
+    {{ id = "argo.color.velocity",    name = "Color By: Velocity (cm/s)",  param = "Velocity_cms" }},
+    {{ id = "argo.color.depth",       name = "Color By: Depth (m)",        param = "Depth_m" }},
+    {{ id = "argo.color.temperature", name = "Color By: Temperature (C)",  param = "Temperature_C" }},
+    {{ id = "argo.color.salinity",    name = "Color By: Salinity (PSU)",   param = "Salinity_PSU" }},
+    {{ id = "argo.color.oxygen",      name = "Color By: Dissolved Oxygen", param = "Oxygen_umolkg" }},
+    {{ id = "argo.color.chlorophyll", name = "Color By: Chlorophyll-a",    param = "Chlorophyll_mgm3" }},
+    {{ id = "argo.color.nitrate",     name = "Color By: Nitrate",          param = "Nitrate_umolkg" }},
+    {{ id = "argo.color.ph",          name = "Color By: pH (Total)",       param = "pH" }},
+}}
+
+local STYLE_ACTIONS = {{
+    {{
+        id = "argo.style.subtle",
+        name = "Dots: Subtle (High Density)",
+        lua = [[
+            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.Opacity", 0.45)
+            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.SizeSettings.ScaleFactor", 1.4)
+        ]]
     }},
-    GUI = {{
-        Name = "Argo Fleet Color-Mapped Breadcrumbs",
-        Path = "/Float Tracks/Global Argo Fleet"
+    {{
+        id = "argo.style.standard",
+        name = "Dots: Standard",
+        lua = [[
+            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.Opacity", 0.75)
+            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.SizeSettings.ScaleFactor", 2.0)
+        ]]
+    }},
+    {{
+        id = "argo.style.bold",
+        name = "Dots: Bold (Overview)",
+        lua = [[
+            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.Opacity", 0.95)
+            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.SizeSettings.ScaleFactor", 2.8)
+        ]]
     }}
 }}
 
-{wake_nodes_str}
-
 asset.onInitialize(function()
-    openspace.addSceneGraphNode(fleetBreadcrumbs)
-{wake_init_str}
+    for _, node in ipairs(sliceNodes) do
+        openspace.addSceneGraphNode(node)
+    end
+
+    -- Self-contained command probing exact ColorMapping property path on first slice
+    local sampleId = (#sliceNodes > 0) and sliceNodes[1].Identifier or "Argo_Slice_0000"
+    for _, act in ipairs(COLOR_ACTIONS) do
+        local cmd = string.format([[
+            local suffixes = {{
+                ".Renderable.Coloring.ColorMapping.Parameter",
+                ".Renderable.Coloring.ColorMapping.ColorParameter",
+                ".Renderable.ColorMapping.Parameter",
+                ".Renderable.ColorMapping.ColorParameter"
+            }}
+            for _, s in ipairs(suffixes) do
+                if openspace.hasProperty("Scene.%s" .. s) then
+                    openspace.setPropertyValue("Scene.Argo_Slice_*" .. s, "%s")
+                    return
+                end
+            end
+            openspace.printError("No ColorMapping parameter property found on Scene.%s")
+        ]], sampleId, act.param, sampleId)
+
+        openspace.action.registerAction({{
+            Identifier = act.id,
+            Name = act.name,
+            Command = cmd,
+            Documentation = "Switch color mapping parameter across all Argo time slices.",
+            GuiPath = "/Argo Fleet/Color Variable",
+            IsLocal = true
+        }})
+    end
+
+    for _, act in ipairs(STYLE_ACTIONS) do
+        openspace.action.registerAction({{
+            Identifier = act.id,
+            Name = act.name,
+            Command = act.lua,
+            Documentation = "Adjust dot size and opacity across all Argo time slices.",
+            GuiPath = "/Argo Fleet/Dot Appearance",
+            IsLocal = true
+        }})
+    end
+
     if openspace.hasProperty(BATHYMETRY_MULT_PROP) then
         openspace.setPropertyValueSingle(BATHYMETRY_MULT_PROP, VERTICAL_EMPHASIS)
     end
@@ -644,15 +692,22 @@ asset.onDeinitialize(function()
     if openspace.hasProperty(BATHYMETRY_MULT_PROP) then
         openspace.setPropertyValueSingle(BATHYMETRY_MULT_PROP, 1.0)
     end
-{wake_deinit_str}
-    openspace.removeSceneGraphNode(fleetBreadcrumbs)
+    for _, act in ipairs(COLOR_ACTIONS) do
+        openspace.action.removeAction(act.id)
+    end
+    for _, act in ipairs(STYLE_ACTIONS) do
+        openspace.action.removeAction(act.id)
+    end
+    for i = #sliceNodes, 1, -1 do
+        openspace.removeSceneGraphNode(sliceNodes[i])
+    end
 end)
 
-{ocean_exp}asset.export("fleetBreadcrumbs", fleetBreadcrumbs)
+{ocean_exp}asset.export("sliceNodes", sliceNodes)
 
 asset.meta = {{
-    Name = "Global Argo Fleet Multi-Variable & Velocity Visualizer",
-    Description = [[Time-progressive GPU color-mapped breadcrumb cloud + animated wakes for Argo & BGC-Argo fleets.]],
+    Name = "Global Argo Fleet Cumulative Time-Slice Visualizer",
+    Description = [[Progressively fills the ocean with color-mapped Argo & BGC-Argo breadcrumbs with one-click GUI color/style actions.]],
     Author = "OpenSpace Team",
     URL = "https://www.openspaceproject.com"
 }}
@@ -664,7 +719,7 @@ asset.meta = {{
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Build time-progressive GPU global Argo / BGC-Argo fleet breadcrumbs for OpenSpace v0.22.0."
+        description="Build cumulative time-sliced GPU global Argo / BGC-Argo fleet breadcrumbs for OpenSpace v0.22.0."
     )
     parser.add_argument(
         "-i", "--input", type=Path, default=None,
@@ -680,19 +735,11 @@ def main() -> None:
     )
     parser.add_argument(
         "-m", "--max-points", type=int, default=2000,
-        help="Max extrema-preserving vertices per float in the breadcrumb cloud (default: 2000)"
+        help="Max extrema-preserving vertices per float (default: 2000)"
     )
     parser.add_argument(
-        "--fade-in-days", type=float, default=2.0,
-        help="Days over which each breadcrumb smoothly fades in as a float reaches it (default: 2.0)"
-    )
-    parser.add_argument(
-        "--wake-length", type=float, default=0.12,
-        help="Fraction (0..1) of mission duration shown as fading wake behind each moving float (default: 0.12)"
-    )
-    parser.add_argument(
-        "--no-wakes", action="store_true",
-        help="Export only the GPU RenderablePointCloud (automatically enabled when >150 floats)"
+        "--slice-days", type=int, default=30,
+        help="Time bin size in days for cumulative ocean fill-in (default: 30)"
     )
     parser.add_argument(
         "--workers", type=int, default=6,
@@ -730,14 +777,9 @@ def main() -> None:
     args.data_dir.mkdir(parents=True, exist_ok=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    include_wakes = not args.no_wakes
-    if include_wakes and len(wmo_list) > 150:
-        log(f"[INFO] {len(wmo_list)} floats requested: automatically disabling per-float wake nodes (--no-wakes) for smooth 60 FPS.")
-        include_wakes = False
-
     log("=" * 72)
-    log("OpenSpace v0.22.0 Global Argo Fleet Visualizer (Time-Progressive Breadcrumbs)")
-    log(f"Floats: {len(wmo_list)} | Emphasis: {args.vertical_emphasis}x | Fade-In: {args.fade_in_days} days")
+    log("OpenSpace v0.22.0 Global Argo Fleet Visualizer (TimeFrame Slices + GUI Actions)")
+    log(f"Floats: {len(wmo_list)} | Emphasis: {args.vertical_emphasis}x | Slice Bin: {args.slice_days} days")
     log("=" * 72)
 
     downloaded_files: list[tuple[str, Path, Path | None]] = []
@@ -773,49 +815,31 @@ def main() -> None:
         return
 
     results.sort(key=lambda item: item[0])
-
-    # 1. Write combined breadcrumb CSV with ISO Time column for RenderablePointCloud
-    csv_name = "argo_fleet_breadcrumbs.csv"
-    csv_path = args.output_dir / csv_name
     combined_df = pd.concat([df for _, df in results], ignore_index=True)
-    combined_df["Time"] = combined_df["datetime"].dt.strftime("%Y-%m-%dT%H:%M:%S")
-    export_cols = [
-        "X", "Y", "Z", "Time", "wmo_id", "cycle",
-        "Velocity_cms", "Depth_m", "Temperature_C", "Salinity_PSU",
-        "Oxygen_umolkg", "Chlorophyll_mgm3", "Nitrate_umolkg", "pH"
-    ]
-    combined_df[export_cols].to_csv(csv_path, index=False, float_format="%.4f")
 
-    # 2. Write lightweight wake keyframes if enabled
-    if include_wakes:
-        wakes_dir = args.output_dir / "wakes"
-        wakes_dir.mkdir(parents=True, exist_ok=True)
-        for wmo_id, df in tqdm(results, desc="Building Wakes  ", unit="float"):
-            write_wake_keyframes_asset(wakes_dir, wmo_id, df)
+    # 1. Write chronological time-slice CSVs
+    slice_entries = write_time_slice_csvs(
+        args.output_dir / "slices",
+        combined_df,
+        slice_days=args.slice_days,
+    )
 
-    # 3. Write Colormap & Master Asset
+    # 2. Write Colormap & Master Asset (with auto-discovery + GUI Actions)
     cmap_path = write_colormap_file(args.output_dir)
     master_path = write_fleet_master_asset(
         args.output_dir,
-        csv_filename=csv_name,
         cmap_filename=cmap_path.name,
-        float_dfs=results,
         vertical_emphasis=args.vertical_emphasis,
-        fade_in_days=args.fade_in_days,
-        wake_fraction=args.wake_length,
-        include_animated_wakes=include_wakes,
         ocean_asset_path=ocean_asset,
     )
 
     total_pts = len(combined_df)
-    t_min_str = combined_df["Time"].min()
-    t_max_str = combined_df["Time"].max()
     log("\n" + "=" * 72)
-    log(f"Built Global Fleet Bundle ({len(results)} floats, {total_pts:,} total vertices):")
+    log(f"Built Cumulative Fleet Bundle ({len(results)} floats, {total_pts:,} total vertices across {len(slice_entries)} time slices):")
     log(f"  -> Master Asset : {master_path.resolve()}")
-    log(f"  -> Breadcrumbs  : {csv_name} ({csv_path.stat().st_size / (1024*1024):.2f} MB)")
-    log(f"  -> Time Range   : {t_min_str} to {t_max_str} (Fade-In: {args.fade_in_days} days)")
-    log("  -> Available Color Quantities in OpenSpace GUI (ColorMapping):")
+    log(f"  -> Time Span    : {slice_entries[0][2]} to {combined_df['datetime'].max().strftime('%Y-%m-%dT%H:%M:%S.00Z')}")
+    log("  -> GUI Actions  : /Argo Fleet/Color Variable & /Argo Fleet/Dot Appearance")
+    log("  -> Available Color Quantities:")
     for key, label, vmin, vmax in SCALAR_SPECS:
         valid_pct = 100.0 * combined_df[key].notna().mean()
         log(f"       * {key:<18} ({label}) [{vmin}..{vmax}] — {valid_pct:.1f}% active coverage")

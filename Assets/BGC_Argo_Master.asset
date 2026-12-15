@@ -1,14 +1,16 @@
+local oceanBathymetry = asset.require("scene/solarsystem/planets/earth/ocean/ocean_earth")
 local wrapper = asset.require("./BGC_Argo_Wrapper.asset")
 
--- Load all float trajectories (wrapper initializes ocean_earth and syncs DEM multiplier first)
+-- Load all float trajectories (ocean_earth 3D bathymetry & DEM multiplier initialize first)
 local float_BGC_5904663 = asset.require("./BGC_5904663.asset")
 local float_BGC_5906236 = asset.require("./BGC_5906236.asset")
 
+asset.export("oceanBathymetry", oceanBathymetry)
 asset.export("wrapper", wrapper)
 
 asset.meta = {
-    Name = "BGC-Argo Floats Master Loader",
-    Description = [[Loads 3D ocean bathymetry and real Argo _traj.nc trajectories with WGS84 local-normal depth emphasis.]],
+    Name = "Argo Floats Master Loader",
+    Description = [[Loads 3D ocean bathymetry (ocean_earth) and real Argo _traj.nc trajectories with WGS84 local-normal depth emphasis.]],
     Author = "OpenSpace Team",
     URL = "https://www.openspaceproject.com"
 }
