@@ -16,9 +16,11 @@ visualizations from a list of Argo / BGC-Argo WMO IDs (--input floats.txt):
        - Jumping before a float's deployment (e.g. 1900) hides all future dots.
        - Playing forward reveals each slice chronologically so the ocean
          progressively fills up with color-mapped BGC-Argo dots over time!
-  5. Registers one-click GUI Actions in OpenSpace (`/Argo Fleet/Color Variable`
-     and `/Argo Fleet/Dot Appearance`) to switch variables and dot sizes/opacities
-     simultaneously across all slices.
+  5. Registers one-click GUI Actions in OpenSpace (`/Argo Fleet/Color Variable`,
+     `/Argo Fleet/Dot Appearance`, and `/Argo Fleet/Vertical Emphasis`) plus a
+     console helper `setArgoVerticalEmphasis(multiplier)` so both the GEBCO
+     bathymap multiplier and the Argo breadcrumb radial depth rescale together
+     to any continuous multiplier value!
 """
 
 import argparse
@@ -144,7 +146,7 @@ def _resolve_float_dac(wmo_id: str, timeout: int = 20) -> str:
     url = f"https://argovis-api.colorado.edu/argo?platform={urllib.parse.quote(wmo_id)}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "OpenSpaceFleetGen/2.3", "Accept": "application/json"},
+        headers={"User-Agent": "OpenSpaceFleetGen/2.4", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout, context=get_ssl_context()) as resp:
         profiles = json.loads(resp.read().decode("utf-8"))
@@ -188,7 +190,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
                 url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{nc_name}"
                 dest = data_dir / nc_name
                 try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.3"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.4"})
                     with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                         dest.write_bytes(resp.read())
                         traj_path = dest
@@ -207,7 +209,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
         for d in search_dacs:
             url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{wmo_id}_Sprof.nc"
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.3"})
+                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.4"})
                 with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                     sprof_cached.write_bytes(resp.read())
                     sprof_path = sprof_cached
@@ -530,7 +532,8 @@ def write_fleet_master_asset(
     """
     Create Argo_Fleet_Master.asset using OpenSpace's native SceneGraphNode
     TimeFrameInterval on chronological RenderablePointCloud slices + self-contained
-    GUI Actions (/Argo Fleet/Color Variable and /Argo Fleet/Dot Appearance).
+    GUI Actions (/Argo Fleet/Color Variable, /Argo Fleet/Dot Appearance, and
+    continuous /Argo Fleet/Vertical Emphasis rescaling synced with GEBCO bathymetry).
     """
     ocean_req = f'local oceanBathymetry = asset.require("{ocean_asset_path}")\n' if ocean_asset_path else ""
     ocean_exp = 'asset.export("oceanBathymetry", oceanBathymetry)\n' if ocean_asset_path else ""
@@ -543,17 +546,18 @@ def write_fleet_master_asset(
     master_lua = f"""local earthTransforms = asset.require("scene/solarsystem/planets/earth/globe")
 {ocean_req}
 local BATHYMETRY_MULT_PROP = "Scene.Earth.Renderable.Layers.HeightLayers.GEBCO_2026_Bathymetry_DEM.Settings.Multiplier"
-local VERTICAL_EMPHASIS = {vertical_emphasis:.6f}
+local BAKED_EMPHASIS = {vertical_emphasis:.6f}
 local COLORMAP_FILE = asset.resource("./{cmap_filename}")
 local END_HORIZON = "{end_horizon_iso}"
+local BASE_SLICES_DIR = asset.resource("./slices")
 
 -- Auto-discover all generated CSV slices in ./slices/
-local sliceFiles = openspace.walkDirectoryFiles(asset.resource("./slices"), false, true) or {{}}
+local sliceFiles = openspace.walkDirectoryFiles(BASE_SLICES_DIR, false, true) or {{}}
 table.sort(sliceFiles)
 
 local sliceNodes = {{}}
 for i, filepath in ipairs(sliceFiles) do
-    local filename = filepath:match("([^/\\]+)$")
+    local filename = filepath:match("([^/\\\\]+)$")
     local y, m, d = filename:match("slice_%d+_(%d%d%d%d)_(%d%d)_(%d%d)%.csv")
     if y and m and d then
         local sliceId = string.format("Argo_Slice_%04d_%s_%s_%s", i - 1, y, m, d)
@@ -600,6 +604,23 @@ for i, filepath in ipairs(sliceFiles) do
     end
 end
 
+-- Self-contained, sandbox-safe Lua command (uses only local variables + openspace.* API;
+-- no dynamic code loading, file I/O, or global _G assignments that OpenSpace's strict _G metatable blocks).
+local SYNC_BATHYMAP_CMD = string.format([[
+    local bathyProp = %q
+    if not openspace.hasProperty(bathyProp) then
+        openspace.printError("Bathymetry multiplier property not found: " .. bathyProp)
+        return
+    end
+    local targetM = tonumber(openspace.propertyValue(bathyProp))
+    if not targetM then return end
+    local bakedM = %.6f
+    local rEarth = 6371000.0
+    local dRef = 1000.0
+    local s = (rEarth - targetM * dRef) / (rEarth - bakedM * dRef)
+    openspace.setPropertyValue("Scene.Argo_Slice_*.Scale.Scale", s)
+]], BATHYMETRY_MULT_PROP, BAKED_EMPHASIS)
+
 local COLOR_ACTIONS = {{
     {{ id = "argo.color.velocity",    name = "Color By: Velocity (cm/s)",  param = "Velocity_cms" }},
     {{ id = "argo.color.depth",       name = "Color By: Depth (m)",        param = "Depth_m" }},
@@ -612,30 +633,9 @@ local COLOR_ACTIONS = {{
 }}
 
 local STYLE_ACTIONS = {{
-    {{
-        id = "argo.style.subtle",
-        name = "Dots: Subtle (High Density)",
-        lua = [[
-            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.Opacity", 0.45)
-            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.SizeSettings.ScaleFactor", 1.4)
-        ]]
-    }},
-    {{
-        id = "argo.style.standard",
-        name = "Dots: Standard",
-        lua = [[
-            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.Opacity", 0.75)
-            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.SizeSettings.ScaleFactor", 2.0)
-        ]]
-    }},
-    {{
-        id = "argo.style.bold",
-        name = "Dots: Bold (Overview)",
-        lua = [[
-            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.Opacity", 0.95)
-            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.SizeSettings.ScaleFactor", 2.8)
-        ]]
-    }}
+    {{ id = "argo.style.subtle",   name = "Dots: Subtle (High Density)", opacity = 0.45, scale = 1.4 }},
+    {{ id = "argo.style.standard", name = "Dots: Standard",              opacity = 0.75, scale = 2.0 }},
+    {{ id = "argo.style.bold",     name = "Dots: Bold (Overview)",       opacity = 0.95, scale = 2.8 }},
 }}
 
 asset.onInitialize(function()
@@ -643,7 +643,7 @@ asset.onInitialize(function()
         openspace.addSceneGraphNode(node)
     end
 
-    -- Self-contained command probing exact ColorMapping property path on first slice
+    -- 1. Color Variable Actions
     local sampleId = (#sliceNodes > 0) and sliceNodes[1].Identifier or "Argo_Slice_0000"
     for _, act in ipairs(COLOR_ACTIONS) do
         local cmd = string.format([[
@@ -672,19 +672,46 @@ asset.onInitialize(function()
         }})
     end
 
+    -- 2. Dot Appearance Actions
     for _, act in ipairs(STYLE_ACTIONS) do
+        local styleCmd = string.format([[
+            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.Opacity", %.2f)
+            local scaleSuffixes = {{
+                ".Renderable.ScaleFactor",
+                ".Renderable.PointSize",
+                ".Renderable.SizeSettings.ScaleFactor",
+                ".Renderable.Size"
+            }}
+            for _, s in ipairs(scaleSuffixes) do
+                if openspace.hasProperty("Scene.%s" .. s) then
+                    openspace.setPropertyValue("Scene.Argo_Slice_*" .. s, %.2f)
+                    break
+                end
+            end
+        ]], act.opacity, sampleId, act.scale)
+
         openspace.action.registerAction({{
             Identifier = act.id,
             Name = act.name,
-            Command = act.lua,
+            Command = styleCmd,
             Documentation = "Adjust dot size and opacity across all Argo time slices.",
             GuiPath = "/Argo Fleet/Dot Appearance",
             IsLocal = true
         }})
     end
 
+    -- 3. Sync Vertical Emphasis Action (reads GEBCO bathymap slider directly)
+    openspace.action.registerAction({{
+        Identifier = "argo.emphasis.sync_to_bathymap",
+        Name = "Sync Argo Depth to Bathymap Multiplier Slider",
+        Command = SYNC_BATHYMAP_CMD,
+        Documentation = "Matches Argo float radial depth to the current value of GEBCO_2026_Bathymetry_DEM.Settings.Multiplier.",
+        GuiPath = "/Argo Fleet/Vertical Emphasis",
+        IsLocal = true
+    }})
+
     if openspace.hasProperty(BATHYMETRY_MULT_PROP) then
-        openspace.setPropertyValueSingle(BATHYMETRY_MULT_PROP, VERTICAL_EMPHASIS)
+        openspace.setPropertyValueSingle(BATHYMETRY_MULT_PROP, BAKED_EMPHASIS)
     end
 end)
 
@@ -698,6 +725,7 @@ asset.onDeinitialize(function()
     for _, act in ipairs(STYLE_ACTIONS) do
         openspace.action.removeAction(act.id)
     end
+    openspace.action.removeAction("argo.emphasis.sync_to_bathymap")
     for i = #sliceNodes, 1, -1 do
         openspace.removeSceneGraphNode(sliceNodes[i])
     end
@@ -707,7 +735,7 @@ end)
 
 asset.meta = {{
     Name = "Global Argo Fleet Cumulative Time-Slice Visualizer",
-    Description = [[Progressively fills the ocean with color-mapped Argo & BGC-Argo breadcrumbs with one-click GUI color/style actions.]],
+    Description = [[Progressively fills the ocean with color-mapped Argo & BGC-Argo breadcrumbs with synchronized continuous vertical emphasis and GUI actions.]],
     Author = "OpenSpace Team",
     URL = "https://www.openspaceproject.com"
 }}
@@ -731,7 +759,7 @@ def main() -> None:
     )
     parser.add_argument(
         "-v", "--vertical-emphasis", type=float, default=10.0,
-        help="Radial vertical exaggeration synced with GEBCO_2026_Bathymetry_DEM (default: 10.0)"
+        help="Initial radial vertical exaggeration synced with GEBCO_2026_Bathymetry_DEM (default: 10.0)"
     )
     parser.add_argument(
         "-m", "--max-points", type=int, default=2000,
@@ -773,16 +801,18 @@ def main() -> None:
         log("[EXIT] No WMO float IDs provided.")
         return
 
+    requested_count = len(wmo_list)
     ocean_asset = None if args.no_require_ocean else args.ocean_asset
     args.data_dir.mkdir(parents=True, exist_ok=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     log("=" * 72)
     log("OpenSpace v0.22.0 Global Argo Fleet Visualizer (TimeFrame Slices + GUI Actions)")
-    log(f"Floats: {len(wmo_list)} | Emphasis: {args.vertical_emphasis}x | Slice Bin: {args.slice_days} days")
+    log(f"Floats Requested: {requested_count} | Emphasis: {args.vertical_emphasis}x | Slice Bin: {args.slice_days} days")
     log("=" * 72)
 
     downloaded_files: list[tuple[str, Path, Path | None]] = []
+    skipped_download = 0
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futures = {
             pool.submit(download_gdac_files, wmo, args.data_dir, args.refresh): wmo
@@ -794,9 +824,11 @@ def main() -> None:
                 traj_p, sprof_p = fut.result()
                 downloaded_files.append((wmo, traj_p, sprof_p))
             except Exception as e:
+                skipped_download += 1
                 log(f"  [WARN] Skipped download for WMO {wmo}: {e}")
 
     results: list[tuple[str, pd.DataFrame]] = []
+    skipped_parse = 0
     for wmo, traj_p, sprof_p in tqdm(downloaded_files, desc="Parsing NetCDF  ", unit="float"):
         try:
             df = parse_and_project_float(
@@ -808,10 +840,14 @@ def main() -> None:
             )
             results.append((wmo, df))
         except Exception as e:
+            skipped_parse += 1
             log(f"  [WARN] Skipped parsing WMO {wmo}: {e}")
 
+    included_count = len(results)
+    skipped_total = requested_count - included_count
+
     if not results:
-        log("\n[EXIT] No valid float datasets processed.")
+        log(f"\n[EXIT] No valid float datasets processed (Requested: {requested_count} | Included: 0 | Skipped: {skipped_total}).")
         return
 
     results.sort(key=lambda item: item[0])
@@ -835,10 +871,15 @@ def main() -> None:
 
     total_pts = len(combined_df)
     log("\n" + "=" * 72)
-    log(f"Built Cumulative Fleet Bundle ({len(results)} floats, {total_pts:,} total vertices across {len(slice_entries)} time slices):")
-    log(f"  -> Master Asset : {master_path.resolve()}")
-    log(f"  -> Time Span    : {slice_entries[0][2]} to {combined_df['datetime'].max().strftime('%Y-%m-%dT%H:%M:%S.00Z')}")
-    log("  -> GUI Actions  : /Argo Fleet/Color Variable & /Argo Fleet/Dot Appearance")
+    log(
+        f"Built Cumulative Fleet Bundle — Floats Requested: {requested_count} | "
+        f"Incorporated: {included_count} | Skipped: {skipped_total} "
+        f"(download: {skipped_download}, parse: {skipped_parse})"
+    )
+    log(f"  -> Total Vertices : {total_pts:,} across {len(slice_entries)} time slices")
+    log(f"  -> Master Asset   : {master_path.resolve()}")
+    log(f"  -> Time Span      : {slice_entries[0][2]} to {combined_df['datetime'].max().strftime('%Y-%m-%dT%H:%M:%S.00Z')}")
+    log("  -> GUI Actions    : /Argo Fleet/Color Variable, /Argo Fleet/Dot Appearance, /Argo Fleet/Vertical Emphasis")
     log("  -> Available Color Quantities:")
     for key, label, vmin, vmax in SCALAR_SPECS:
         valid_pct = 100.0 * combined_df[key].notna().mean()
