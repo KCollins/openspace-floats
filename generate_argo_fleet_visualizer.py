@@ -1,0 +1,826 @@
+#!/usr/bin/env python3
+"""
+Generate crash-free, GPU-accelerated global/multi-float OpenSpace v0.22.0
+visualizations from a list of Argo / BGC-Argo WMO IDs (--input floats.txt):
+  1. Downloads authentic GDAC Trajectory (_Dtraj.nc/_Rtraj.nc) and Bio-Profile
+     (_Sprof.nc, when available) NetCDF files in parallel (thread-safe I/O).
+  2. Parses HDF5/NetCDF files sequentially on the main thread (eliminates
+     libhdf5 / netCDF4 multi-thread segfaults).
+  3. Computes UNESCO geometric depth (m) and geodesic 3D speed (cm/s) at every
+     telemetry step, plus merges BGC variables (Temperature, Salinity, Oxygen,
+     Chlorophyll, Nitrate, pH) onto active profile legs (leaving unmeasured
+     parking drift as NaN -> rendered in dim gray via NoDataColor).
+  4. Exports two rock-solid OpenSpace v0.22.0 layers in Argo_Fleet_Master.asset:
+       - Argo_Fleet_Color_Breadcrumbs (RenderablePointCloud): single-draw-call
+         GPU point cloud of all floats with time-progressive FadeInDuration so
+         the ocean fills up with color-mapped dots over time, with live GUI
+         switching across Velocity_cms, Depth_m, Temperature_C, Salinity_PSU,
+         Oxygen_umolkg, Chlorophyll_mgm3, Nitrate_umolkg, and pH.
+       - Argo_Fleet_Animated_Wakes (lightweight RenderableTrailTrajectory nodes
+         with ShowFullTrail = false, EnableFade = true, Rendering = "Lines+Points"):
+         renders a live fading trail + head marker behind each moving float.
+"""
+
+import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import json
+from pathlib import Path
+import ssl
+import urllib.parse
+import urllib.request
+import numpy as np
+import pandas as pd
+
+try:
+    from tqdm import tqdm
+except ImportError:
+    def tqdm(iterable, desc="", unit="it", leave=True):
+        items = list(iterable)
+        total = len(items)
+        for i, item in enumerate(items, 1):
+            print(f"\r{desc}: {i}/{total} {unit}", end="", flush=True)
+            yield item
+        if leave:
+            print(flush=True)
+
+# Exact WGS84 ellipsoid constants matching OpenSpace Earth GlobeBrowsing
+WGS84_A = 6378137.0                               # Semi-major axis (m)
+WGS84_B = 6356752.314245                          # Semi-minor axis (m)
+WGS84_E2 = 1.0 - (WGS84_B ** 2) / (WGS84_A ** 2)  # First eccentricity squared
+
+ARGO_EPOCH = pd.Timestamp("1950-01-01T00:00:00Z")
+
+SCALAR_SPECS = [
+    ("Velocity_cms", "Velocity (cm/s)", 0.0, 40.0),
+    ("Depth_m", "Depth (m)", 0.0, 2000.0),
+    ("Temperature_C", "Temperature (C)", -2.0, 28.0),
+    ("Salinity_PSU", "Salinity (PSU)", 33.0, 37.0),
+    ("Oxygen_umolkg", "Dissolved Oxygen (umol/kg)", 50.0, 350.0),
+    ("Chlorophyll_mgm3", "Chlorophyll-a (mg/m3)", 0.0, 3.0),
+    ("Nitrate_umolkg", "Nitrate (umol/kg)", 0.0, 35.0),
+    ("pH", "pH (Total)", 7.6, 8.2),
+]
+
+
+def log(msg: str) -> None:
+    print(msg, flush=True)
+
+
+def parse_wmo_inputs(floats_arg: str | None, input_file: Path | None) -> list[str]:
+    """Parse WMO float IDs from --input file and/or --floats CLI flag."""
+    wmos: list[str] = []
+    if input_file is not None:
+        if not input_file.exists():
+            raise FileNotFoundError(f"Input float list not found: {input_file.resolve()}")
+        for raw_line in input_file.read_text(encoding="utf-8").splitlines():
+            clean = raw_line.split("#", 1)[0].strip()
+            if not clean:
+                continue
+            for tok in clean.replace(";", ",").split(","):
+                if tok.strip():
+                    wmos.append(tok.strip())
+    if floats_arg:
+        for tok in floats_arg.split(","):
+            if tok.strip():
+                wmos.append(tok.strip())
+    return list(dict.fromkeys(wmos))
+
+
+def get_ssl_context() -> ssl.SSLContext:
+    try:
+        import certifi
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+
+
+def pressure_dbar_to_depth_m(pres_dbar: np.ndarray, lat_deg: np.ndarray) -> np.ndarray:
+    """UNESCO / Fofonoff & Millard (1983) sea pressure (dbar) -> geometric depth (m)."""
+    p = np.maximum(np.asarray(pres_dbar, dtype=float), 0.0)
+    sin_lat = np.sin(np.radians(np.asarray(lat_deg, dtype=float)))
+    sin2 = sin_lat ** 2
+    g = 9.780318 * (1.0 + (5.2788e-3 + 2.36e-5 * sin2) * sin2) + 1.092e-6 * p
+    x = (((-1.82e-15 * p + 2.279e-10) * p - 2.2512e-5) * p + 9.72659) * p
+    return x / g
+
+
+def haversine_m(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: np.ndarray) -> np.ndarray:
+    """Vectorized great-circle distance in meters between consecutive (lat, lon) pairs."""
+    r = 6371008.8
+    phi1, phi2 = np.radians(lat1), np.radians(lat2)
+    dphi = phi2 - phi1
+    dlambda = np.radians(lon2 - lon1)
+    a = np.sin(dphi / 2.0) ** 2 + np.cos(phi1) * np.cos(phi2) * (np.sin(dlambda / 2.0) ** 2)
+    return 2.0 * r * np.arcsin(np.minimum(1.0, np.sqrt(a)))
+
+
+def geodetic_to_ecef_wgs84_emphasized(
+    lat_deg: np.ndarray,
+    lon_deg: np.ndarray,
+    depth_m: np.ndarray,
+    vertical_emphasis: float = 10.0,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Convert (lat, lon, depth) directly into global WGS84 ECEF meters with radial
+    vertical emphasis along each point's local ellipsoidal normal.
+    """
+    alt_m = -np.maximum(depth_m, 0.0) * vertical_emphasis
+    lat = np.radians(lat_deg)
+    lon = np.radians(lon_deg)
+    sin_lat = np.sin(lat)
+    cos_lat = np.cos(lat)
+
+    N = WGS84_A / np.sqrt(1.0 - WGS84_E2 * (sin_lat ** 2))
+    x = (N + alt_m) * cos_lat * np.cos(lon)
+    y = (N + alt_m) * cos_lat * np.sin(lon)
+    z = (N * (1.0 - WGS84_E2) + alt_m) * sin_lat
+    return x, y, z
+
+
+def _resolve_float_dac(wmo_id: str, timeout: int = 20) -> str:
+    url = f"https://argovis-api.colorado.edu/argo?platform={urllib.parse.quote(wmo_id)}"
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": "OpenSpaceFleetGen/2.1", "Accept": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=timeout, context=get_ssl_context()) as resp:
+        profiles = json.loads(resp.read().decode("utf-8"))
+    for prof in profiles or []:
+        if prof.get("data_center"):
+            return str(prof["data_center"]).strip().lower()
+    return "aoml"
+
+
+def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> tuple[Path, Path | None]:
+    """Download <wmo>_Dtraj.nc (or _Rtraj.nc) and optional <wmo>_Sprof.nc from Ifremer GDAC."""
+    traj_path = None
+    for suffix in ("Dtraj", "Rtraj"):
+        cached = data_dir / f"{wmo_id}_{suffix}.nc"
+        if cached.exists() and not refresh:
+            traj_path = cached
+            break
+
+    sprof_cached = data_dir / f"{wmo_id}_Sprof.nc"
+    sprof_path = sprof_cached if (sprof_cached.exists() and not refresh) else None
+
+    if traj_path is not None and sprof_path is not None:
+        return traj_path, sprof_path
+
+    try:
+        dac = _resolve_float_dac(wmo_id)
+    except Exception:
+        dac = "aoml"
+
+    candidate_dacs = list(dict.fromkeys([
+        dac, "aoml", "coriolis", "csiro", "bodc", "jma", "incois", "kma", "meds", "nmdis"
+    ]))
+
+    ctx = get_ssl_context()
+    resolved_dac = None
+
+    if traj_path is None:
+        for d in candidate_dacs:
+            for suffix in ("Dtraj", "Rtraj"):
+                nc_name = f"{wmo_id}_{suffix}.nc"
+                url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{nc_name}"
+                dest = data_dir / nc_name
+                try:
+                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.1"})
+                    with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
+                        dest.write_bytes(resp.read())
+                        traj_path = dest
+                        resolved_dac = d
+                        break
+                except Exception:
+                    continue
+            if traj_path is not None:
+                break
+
+    if traj_path is None:
+        raise RuntimeError(f"Could not find _Dtraj.nc or _Rtraj.nc on GDAC for WMO {wmo_id}")
+
+    if sprof_path is None:
+        search_dacs = [resolved_dac] if resolved_dac else candidate_dacs
+        for d in search_dacs:
+            url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{wmo_id}_Sprof.nc"
+            try:
+                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.1"})
+                with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
+                    sprof_cached.write_bytes(resp.read())
+                    sprof_path = sprof_cached
+                    break
+            except Exception:
+                continue
+
+    return traj_path, sprof_path
+
+
+def _read_nc_vars(nc_path: Path, wanted: list[str]) -> dict[str, np.ndarray]:
+    """Read NetCDF variables on the main thread (avoids libhdf5 thread-safety segfaults)."""
+    try:
+        import netCDF4 as nc
+        with nc.Dataset(nc_path, "r") as ds:
+            out = {}
+            for var in wanted:
+                if var in ds.variables:
+                    arr = ds.variables[var][:]
+                    if np.ma.isMaskedArray(arr):
+                        fill = np.nan if arr.dtype.kind in "fc" else -1
+                        arr = arr.filled(fill)
+                    out[var] = np.asarray(arr)
+            return out
+    except ImportError:
+        pass
+
+    try:
+        import xarray as xr
+        with xr.open_dataset(nc_path, decode_times=False, mask_and_scale=True) as ds:
+            return {var: ds[var].to_numpy() for var in wanted if var in ds.variables}
+    except ImportError:
+        pass
+
+    from scipy.io import netcdf_file
+    with netcdf_file(str(nc_path), "r", mmap=False) as ds:
+        out = {}
+        for var in wanted:
+            if var in ds.variables:
+                v = ds.variables[var]
+                arr = v.data.copy()
+                fill = getattr(v, "_FillValue", None)
+                if fill is not None and arr.dtype.kind in "fc":
+                    arr = np.where(arr == fill, np.nan, arr)
+                out[var] = arr
+        return out
+
+
+def _extract_sprof_lookup(sprof_path: Path | None) -> pd.DataFrame | None:
+    """Extract (cycle, pres, TEMP, PSAL, DOXY, CHLA, NITRATE, PH) from _Sprof.nc."""
+    if sprof_path is None or not sprof_path.exists():
+        return None
+
+    wanted = [
+        "CYCLE_NUMBER", "PRES", "PRES_ADJUSTED",
+        "TEMP", "TEMP_ADJUSTED",
+        "PSAL", "PSAL_ADJUSTED",
+        "DOXY", "DOXY_ADJUSTED",
+        "CHLA", "CHLA_ADJUSTED",
+        "NITRATE", "NITRATE_ADJUSTED",
+        "PH_IN_SITU_TOTAL", "PH_IN_SITU_TOTAL_ADJUSTED",
+    ]
+    v = _read_nc_vars(sprof_path, wanted)
+    if "CYCLE_NUMBER" not in v or "PRES" not in v:
+        return None
+
+    cycles = v["CYCLE_NUMBER"]
+    n_prof, n_levels = v["PRES"].shape
+
+    def best_2d(base: str) -> np.ndarray:
+        raw = v[base].astype(float) if base in v else np.full((n_prof, n_levels), np.nan)
+        adj_name = f"{base}_ADJUSTED"
+        if adj_name in v:
+            adj = v[adj_name].astype(float)
+            raw = np.where(np.isfinite(adj) & (np.abs(adj) < 90000), adj, raw)
+        return np.where(np.isfinite(raw) & (np.abs(raw) < 90000), raw, np.nan)
+
+    pres_2d = best_2d("PRES")
+    temp_2d = best_2d("TEMP")
+    psal_2d = best_2d("PSAL")
+    doxy_2d = best_2d("DOXY")
+    chla_2d = best_2d("CHLA")
+    nitr_2d = best_2d("NITRATE")
+    ph_2d = best_2d("PH_IN_SITU_TOTAL")
+
+    cyc_2d = np.repeat(cycles[:, None], n_levels, axis=1)
+    valid = np.isfinite(pres_2d) & (pres_2d >= 0) & (cyc_2d >= 1)
+
+    df = pd.DataFrame({
+        "cycle": cyc_2d[valid].astype(int),
+        "pres": pres_2d[valid],
+        "Temperature_C": temp_2d[valid],
+        "Salinity_PSU": psal_2d[valid],
+        "Oxygen_umolkg": doxy_2d[valid],
+        "Chlorophyll_mgm3": chla_2d[valid],
+        "Nitrate_umolkg": nitr_2d[valid],
+        "pH": ph_2d[valid],
+    })
+    return df.sort_values(["cycle", "pres"]).reset_index(drop=True)
+
+
+def _extrema_preserving_downsample(df: pd.DataFrame, max_points: int) -> pd.DataFrame:
+    n = len(df)
+    if max_points <= 0 or n <= max_points:
+        return df
+
+    depth = df["Depth_m"].to_numpy()
+    must_keep = np.zeros(n, dtype=bool)
+    must_keep[0] = True
+    must_keep[-1] = True
+    must_keep |= (depth <= 5.0)
+
+    d_prev = np.diff(depth, prepend=depth[0])
+    d_next = np.diff(depth, append=depth[-1])
+    is_extremum = ((d_prev >= 0) & (d_next <= 0) & (np.abs(d_prev) + np.abs(d_next) > 20.0)) | (
+        (d_prev <= 0) & (d_next >= 0) & (np.abs(d_prev) + np.abs(d_next) > 20.0)
+    )
+    must_keep |= is_extremum
+    must_keep |= (np.abs(d_prev) > 25.0) | (np.abs(d_next) > 25.0)
+
+    kept = np.where(must_keep)[0]
+    budget = max_points - len(kept)
+    if budget > 0:
+        unselected = np.where(~must_keep)[0]
+        if len(unselected) > 0:
+            filler = unselected[np.linspace(0, len(unselected) - 1, min(budget, len(unselected)), dtype=int)]
+            kept = np.unique(np.concatenate([kept, filler]))
+
+    return df.iloc[kept].reset_index(drop=True)
+
+
+def parse_and_project_float(
+    wmo_id: str,
+    traj_path: Path,
+    sprof_path: Path | None,
+    vertical_emphasis: float,
+    max_points_per_float: int,
+    surface_clearance_m: float = 1.0,
+) -> pd.DataFrame:
+    """Parse NetCDF telemetry on the main thread, compute velocity & BGC, and project to ECEF."""
+    v = _read_nc_vars(
+        traj_path,
+        ["JULD", "PRES", "PRES_ADJUSTED", "LATITUDE", "LONGITUDE", "CYCLE_NUMBER", "MEASUREMENT_CODE"],
+    )
+    if "JULD" not in v:
+        raise ValueError(f"{traj_path.name} missing JULD")
+
+    juld = v["JULD"].astype(float)
+    n = len(juld)
+    pres_raw = v["PRES"].astype(float) if "PRES" in v else np.full(n, np.nan)
+    if "PRES_ADJUSTED" in v:
+        pres_adj = v["PRES_ADJUSTED"].astype(float)
+        pres = np.where(np.isfinite(pres_adj) & (np.abs(pres_adj) < 12000), pres_adj, pres_raw)
+    else:
+        pres = pres_raw
+
+    lat = v["LATITUDE"].astype(float) if "LATITUDE" in v else np.full(n, np.nan)
+    lon = v["LONGITUDE"].astype(float) if "LONGITUDE" in v else np.full(n, np.nan)
+    cycle = v["CYCLE_NUMBER"].astype(int) if "CYCLE_NUMBER" in v else np.ones(n, dtype=int)
+    mcode = v["MEASUREMENT_CODE"].astype(int) if "MEASUREMENT_CODE" in v else np.zeros(n, dtype=int)
+
+    valid_time = np.isfinite(juld) & (juld > 0) & (juld < 90000) & (cycle >= 1)
+    pres = np.where(np.isfinite(pres) & (pres > -10.0) & (pres < 12000.0), pres, np.nan)
+    lat = np.where(np.isfinite(lat) & (np.abs(lat) <= 90.0), lat, np.nan)
+    lon = np.where(np.isfinite(lon) & (np.abs(lon) <= 360.0), lon, np.nan)
+
+    is_surface_fix = np.isfinite(lat) & np.isfinite(lon) & np.isnan(pres)
+    pres = np.where(is_surface_fix, 0.0, pres)
+
+    df = pd.DataFrame({
+        "juld": juld[valid_time],
+        "pres": pres[valid_time],
+        "lat": lat[valid_time],
+        "lon": lon[valid_time],
+        "cycle": cycle[valid_time],
+        "mcode": mcode[valid_time],
+    }).sort_values("juld").reset_index(drop=True)
+
+    valid_gps = df["lat"].notna() & df["lon"].notna()
+    if valid_gps.sum() < 2:
+        raise ValueError(f"Fewer than 2 valid GPS fixes in {traj_path.name}")
+
+    lon_unwrapped = df["lon"].to_numpy(copy=True)
+    gps_idx = np.where(valid_gps.to_numpy())[0]
+    lon_unwrapped[gps_idx] = np.degrees(np.unwrap(np.radians(lon_unwrapped[gps_idx])))
+    df["lon_unwrapped"] = lon_unwrapped
+
+    df = df.set_index("juld")
+    df["lat"] = df["lat"].interpolate(method="index", limit_direction="both")
+    df["lon_unwrapped"] = df["lon_unwrapped"].interpolate(method="index", limit_direction="both")
+    df = df.reset_index()
+    df["lon"] = ((df["lon_unwrapped"] + 180.0) % 360.0) - 180.0
+
+    df = df.dropna(subset=["pres", "lat", "lon"]).copy()
+    df["pres"] = np.clip(df["pres"], 0.0, None)
+    df["datetime"] = ARGO_EPOCH + pd.to_timedelta(df["juld"], unit="D")
+    df = df.sort_values("datetime").drop_duplicates(subset=["datetime"]).reset_index(drop=True)
+
+    raw_depth = pressure_dbar_to_depth_m(df["pres"].to_numpy(), df["lat"].to_numpy())
+    df["Depth_m"] = np.maximum(raw_depth, surface_clearance_m)
+    df = _extrema_preserving_downsample(df, max_points=max_points_per_float)
+
+    lat_arr = df["lat"].to_numpy()
+    lon_arr = df["lon"].to_numpy()
+    dep_arr = df["Depth_m"].to_numpy()
+    t_sec = (df["datetime"] - pd.Timestamp("1970-01-01T00:00:00Z")).dt.total_seconds().to_numpy()
+
+    if len(df) >= 2:
+        dh = haversine_m(lat_arr[:-1], lon_arr[:-1], lat_arr[1:], lon_arr[1:])
+        dz = np.abs(np.diff(dep_arr))
+        dt = np.maximum(np.diff(t_sec), 1.0)
+        seg_speed_cms = (np.sqrt(dh ** 2 + dz ** 2) / dt) * 100.0
+        seg_speed_cms = np.clip(seg_speed_cms, 0.0, 250.0)
+        df["Velocity_cms"] = np.concatenate([[seg_speed_cms[0]], seg_speed_cms])
+    else:
+        df["Velocity_cms"] = 0.0
+
+    for col in ("Temperature_C", "Salinity_PSU", "Oxygen_umolkg", "Chlorophyll_mgm3", "Nitrate_umolkg", "pH"):
+        df[col] = np.nan
+
+    sprof_df = _extract_sprof_lookup(sprof_path)
+    if sprof_df is not None and not sprof_df.empty:
+        d_depth = np.diff(dep_arr, prepend=dep_arr[0])
+        is_profile_leg = (d_depth < -2.0) | (dep_arr <= 15.0)
+
+        for cyc_num, cyc_grp in df[is_profile_leg].groupby("cycle"):
+            sp_cyc = sprof_df[sprof_df["cycle"] == cyc_num]
+            if sp_cyc.empty:
+                continue
+            sp_pres = sp_cyc["pres"].to_numpy()
+            traj_pres = cyc_grp["pres"].to_numpy()
+            idx_hits = cyc_grp.index.to_numpy()
+
+            for col in ("Temperature_C", "Salinity_PSU", "Oxygen_umolkg", "Chlorophyll_mgm3", "Nitrate_umolkg", "pH"):
+                vals = sp_cyc[col].to_numpy()
+                valid_v = np.isfinite(vals)
+                if valid_v.sum() >= 2:
+                    df.loc[idx_hits, col] = np.interp(
+                        traj_pres, sp_pres[valid_v], vals[valid_v], left=np.nan, right=np.nan
+                    )
+
+    x, y, z = geodetic_to_ecef_wgs84_emphasized(
+        df["lat"].to_numpy(),
+        df["lon"].to_numpy(),
+        df["Depth_m"].to_numpy(),
+        vertical_emphasis=vertical_emphasis,
+    )
+    df["X"] = x
+    df["Y"] = y
+    df["Z"] = z
+    df["wmo_id"] = wmo_id
+    return df
+
+
+def write_colormap_file(output_dir: Path) -> Path:
+    """Write a perceptually uniform oceanographic colormap in OpenSpace .cmap format."""
+    stops = [
+        (0.18995, 0.07176, 0.23217, 1.0),
+        (0.25107, 0.25237, 0.63374, 1.0),
+        (0.19659, 0.49401, 0.75657, 1.0),
+        (0.11650, 0.72793, 0.63689, 1.0),
+        (0.47750, 0.88914, 0.37123, 1.0),
+        (0.87079, 0.87885, 0.14193, 1.0),
+        (0.99324, 0.60616, 0.11404, 1.0),
+        (0.89203, 0.25862, 0.04558, 1.0),
+        (0.47960, 0.01583, 0.01055, 1.0),
+    ]
+    lines = [str(len(stops))]
+    for r, g, b, a in stops:
+        lines.append(f"{r:.5f} {g:.5f} {b:.5f} {a:.2f}")
+    cmap_path = output_dir / "argo_ocean_colormap.cmap"
+    cmap_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return cmap_path
+
+
+def write_wake_keyframes_asset(
+    wakes_dir: Path,
+    wmo_id: str,
+    df: pd.DataFrame,
+    max_wake_keys: int = 800,
+) -> Path:
+    """Write compact keyframes for one float's animated fading wake trail."""
+    sub_df = _extrema_preserving_downsample(df, max_points=max_wake_keys)
+    lines = ["local keyframes = {"]
+    for row in sub_df.itertuples(index=False):
+        iso_t = row.datetime.strftime("%Y-%m-%dT%H:%M:%S")
+        lines.append(
+            f'  ["{iso_t}"] = {{ Type = "StaticTranslation", '
+            f'Position = {{ {row.X:.2f}, {row.Y:.2f}, {row.Z:.2f} }} }},'
+        )
+    lines.append("}")
+    lines.append('asset.export("keyframes", keyframes)')
+    out_path = wakes_dir / f"wake_{wmo_id}_keyframes.asset"
+    out_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return out_path
+
+
+def write_fleet_master_asset(
+    output_dir: Path,
+    csv_filename: str,
+    cmap_filename: str,
+    float_dfs: list[tuple[str, pd.DataFrame]],
+    vertical_emphasis: float,
+    fade_in_days: float,
+    wake_fraction: float,
+    include_animated_wakes: bool,
+    ocean_asset_path: str | None = "scene/solarsystem/planets/earth/ocean/ocean_earth",
+) -> Path:
+    """
+    Create Argo_Fleet_Master.asset with time-progressive FadeInDuration on
+    RenderablePointCloud (dots appear as each float reaches them and stay
+    visible to fill the ocean over time) + optional animated wake trails.
+    """
+    ocean_req = f'local oceanBathymetry = asset.require("{ocean_asset_path}")\n' if ocean_asset_path else ""
+    ocean_exp = 'asset.export("oceanBathymetry", oceanBathymetry)\n' if ocean_asset_path else ""
+    fade_in_sec = max(1.0, fade_in_days * 86400.0)
+
+    param_opts_lines = []
+    for col_key, _, vmin, vmax in SCALAR_SPECS:
+        param_opts_lines.append(f'                    {{ Key = "{col_key}", Range = {{ {vmin}, {vmax} }} }},')
+    param_opts_block = "\n".join(param_opts_lines)
+
+    wake_req_lines = []
+    wake_node_lines = []
+    wake_init_lines = []
+    wake_deinit_lines = []
+
+    if include_animated_wakes:
+        for idx, (wmo_id, df) in enumerate(float_dfs):
+            t0 = df["datetime"].min().strftime("%Y-%m-%dT%H:%M:%S.00Z")
+            t1 = df["datetime"].max().strftime("%Y-%m-%dT%H:%M:%S.00Z")
+            mission_sec = max(86400.0, (df["datetime"].max() - df["datetime"].min()).total_seconds())
+            sample_int = max(3600, int(mission_sec / 2500))
+            hue_t = (idx % 12) / 12.0
+            r = round(0.15 + 0.80 * abs(np.sin(np.pi * hue_t)), 3)
+            g = round(0.45 + 0.50 * abs(np.cos(np.pi * hue_t)), 3)
+            b = round(0.95 - 0.65 * hue_t, 3)
+
+            wake_req_lines.append(f'local kf_{wmo_id} = asset.require("./wakes/wake_{wmo_id}_keyframes.asset")')
+            wake_node_lines.append(f"""local wake_{wmo_id} = {{
+    Identifier = "ArgoWake_{wmo_id}",
+    Parent = earthTransforms.Earth.Identifier,
+    Renderable = {{
+        Type = "RenderableTrailTrajectory",
+        Enabled = true,
+        Translation = {{
+            Type = "TimelineTranslation",
+            Keyframes = kf_{wmo_id}.keyframes
+        }},
+        Color = {{ {r}, {g}, {b} }},
+        StartTime = "{t0}",
+        EndTime = "{t1}",
+        SampleInterval = {sample_int},
+        ShowFullTrail = false,
+        EnableFade = true,
+        LineLength = {wake_fraction:.4f},
+        LineFadeAmount = 0.85,
+        Rendering = "Lines+Points",
+        LineWidth = 2.0,
+        PointSize = 4,
+        EnableSpline = false
+    }},
+    GUI = {{
+        Name = "Wake {wmo_id}",
+        Path = "/Float Tracks/Global Argo Fleet/Animated Wakes",
+        Focusable = false
+    }}
+}}""")
+            wake_init_lines.append(f"    openspace.addSceneGraphNode(wake_{wmo_id})")
+            wake_deinit_lines.append(f"    openspace.removeSceneGraphNode(wake_{wmo_id})")
+
+    wake_reqs_str = "\n".join(wake_req_lines)
+    wake_nodes_str = "\n\n".join(wake_node_lines)
+    wake_init_str = "\n".join(wake_init_lines)
+    wake_deinit_str = "\n".join(wake_deinit_lines)
+
+    master_lua = f"""local earthTransforms = asset.require("scene/solarsystem/planets/earth/globe")
+{ocean_req}{wake_reqs_str}
+
+local BATHYMETRY_MULT_PROP = "Scene.Earth.Renderable.Layers.HeightLayers.GEBCO_2026_Bathymetry_DEM.Settings.Multiplier"
+local VERTICAL_EMPHASIS = {vertical_emphasis:.6f}
+
+-- 1. GPU Time-Progressive Color-Mapped Breadcrumb Cloud
+--    Dots fade in over {fade_in_days:.1f} day(s) as floats reach them and stay visible
+--    to fill the ocean over time. Switch Parameter in GUI: Velocity_cms, Depth_m,
+--    Temperature_C, Salinity_PSU, Oxygen_umolkg, Chlorophyll_mgm3, Nitrate_umolkg, pH
+local fleetBreadcrumbs = {{
+    Identifier = "Argo_Fleet_Color_Breadcrumbs",
+    Parent = earthTransforms.Earth.Identifier,
+    Renderable = {{
+        Type = "RenderablePointCloud",
+        File = asset.resource("./{csv_filename}"),
+        UseCaching = false,
+        DataMapping = {{
+            X = "X",
+            Y = "Y",
+            Z = "Z",
+            Time = "Time"
+        }},
+        FadeInDuration = {fade_in_sec:.1f},
+        Coloring = {{
+            UseAdditiveBlending = false,
+            ColorMapping = {{
+                File = asset.resource("./{cmap_filename}"),
+                ParameterOptions = {{
+{param_opts_block}
+                }},
+                NoDataColor = {{ 0.38, 0.40, 0.44, 0.35 }}
+            }}
+        }},
+        SizeSettings = {{
+            ScaleExponent = 3.8,
+            ScaleFactor = 2.2
+        }},
+        Opacity = 0.95
+    }},
+    GUI = {{
+        Name = "Argo Fleet Color-Mapped Breadcrumbs",
+        Path = "/Float Tracks/Global Argo Fleet"
+    }}
+}}
+
+{wake_nodes_str}
+
+asset.onInitialize(function()
+    openspace.addSceneGraphNode(fleetBreadcrumbs)
+{wake_init_str}
+    if openspace.hasProperty(BATHYMETRY_MULT_PROP) then
+        openspace.setPropertyValueSingle(BATHYMETRY_MULT_PROP, VERTICAL_EMPHASIS)
+    end
+end)
+
+asset.onDeinitialize(function()
+    if openspace.hasProperty(BATHYMETRY_MULT_PROP) then
+        openspace.setPropertyValueSingle(BATHYMETRY_MULT_PROP, 1.0)
+    end
+{wake_deinit_str}
+    openspace.removeSceneGraphNode(fleetBreadcrumbs)
+end)
+
+{ocean_exp}asset.export("fleetBreadcrumbs", fleetBreadcrumbs)
+
+asset.meta = {{
+    Name = "Global Argo Fleet Multi-Variable & Velocity Visualizer",
+    Description = [[Time-progressive GPU color-mapped breadcrumb cloud + animated wakes for Argo & BGC-Argo fleets.]],
+    Author = "OpenSpace Team",
+    URL = "https://www.openspaceproject.com"
+}}
+"""
+    master_path = output_dir / "Argo_Fleet_Master.asset"
+    master_path.write_text(master_lua.strip() + "\n", encoding="utf-8")
+    return master_path
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description="Build time-progressive GPU global Argo / BGC-Argo fleet breadcrumbs for OpenSpace v0.22.0."
+    )
+    parser.add_argument(
+        "-i", "--input", type=Path, default=None,
+        help="Path to text file listing WMO float IDs (one per line or comma-separated)"
+    )
+    parser.add_argument(
+        "-f", "--floats", type=str, default=None,
+        help="Comma-separated WMO float IDs (used if --input is omitted)"
+    )
+    parser.add_argument(
+        "-v", "--vertical-emphasis", type=float, default=10.0,
+        help="Radial vertical exaggeration synced with GEBCO_2026_Bathymetry_DEM (default: 10.0)"
+    )
+    parser.add_argument(
+        "-m", "--max-points", type=int, default=2000,
+        help="Max extrema-preserving vertices per float in the breadcrumb cloud (default: 2000)"
+    )
+    parser.add_argument(
+        "--fade-in-days", type=float, default=2.0,
+        help="Days over which each breadcrumb smoothly fades in as a float reaches it (default: 2.0)"
+    )
+    parser.add_argument(
+        "--wake-length", type=float, default=0.12,
+        help="Fraction (0..1) of mission duration shown as fading wake behind each moving float (default: 0.12)"
+    )
+    parser.add_argument(
+        "--no-wakes", action="store_true",
+        help="Export only the GPU RenderablePointCloud (automatically enabled when >150 floats)"
+    )
+    parser.add_argument(
+        "--workers", type=int, default=6,
+        help="Parallel HTTP download threads (NetCDF parsing runs safely on main thread; default: 6)"
+    )
+    parser.add_argument(
+        "-d", "--data-dir", type=Path, default=Path("Data"),
+        help="Directory to cache downloaded GDAC NetCDF files (default: Data)"
+    )
+    parser.add_argument(
+        "-o", "--output-dir", type=Path, default=Path("FleetAssets"),
+        help="Directory to write generated fleet assets (default: FleetAssets)"
+    )
+    parser.add_argument(
+        "--ocean-asset", type=str, default="scene/solarsystem/planets/earth/ocean/ocean_earth",
+        help="OpenSpace 3D bathymetry asset path (default: scene/solarsystem/planets/earth/ocean/ocean_earth)"
+    )
+    parser.add_argument(
+        "--no-require-ocean", action="store_true",
+        help="Do not require ocean_earth in Argo_Fleet_Master.asset"
+    )
+    parser.add_argument(
+        "--refresh", action="store_true",
+        help="Re-download fresh NetCDF files instead of using Data/ cache"
+    )
+    args = parser.parse_args()
+
+    floats_arg = args.floats if (args.floats or args.input) else "5904663,5906236"
+    wmo_list = parse_wmo_inputs(floats_arg, args.input)
+    if not wmo_list:
+        log("[EXIT] No WMO float IDs provided.")
+        return
+
+    ocean_asset = None if args.no_require_ocean else args.ocean_asset
+    args.data_dir.mkdir(parents=True, exist_ok=True)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+
+    include_wakes = not args.no_wakes
+    if include_wakes and len(wmo_list) > 150:
+        log(f"[INFO] {len(wmo_list)} floats requested: automatically disabling per-float wake nodes (--no-wakes) for smooth 60 FPS.")
+        include_wakes = False
+
+    log("=" * 72)
+    log("OpenSpace v0.22.0 Global Argo Fleet Visualizer (Time-Progressive Breadcrumbs)")
+    log(f"Floats: {len(wmo_list)} | Emphasis: {args.vertical_emphasis}x | Fade-In: {args.fade_in_days} days")
+    log("=" * 72)
+
+    downloaded_files: list[tuple[str, Path, Path | None]] = []
+    with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
+        futures = {
+            pool.submit(download_gdac_files, wmo, args.data_dir, args.refresh): wmo
+            for wmo in wmo_list
+        }
+        for fut in tqdm(as_completed(futures), desc="Downloading GDAC", unit="float"):
+            wmo = futures[fut]
+            try:
+                traj_p, sprof_p = fut.result()
+                downloaded_files.append((wmo, traj_p, sprof_p))
+            except Exception as e:
+                log(f"  [WARN] Skipped download for WMO {wmo}: {e}")
+
+    results: list[tuple[str, pd.DataFrame]] = []
+    for wmo, traj_p, sprof_p in tqdm(downloaded_files, desc="Parsing NetCDF  ", unit="float"):
+        try:
+            df = parse_and_project_float(
+                wmo,
+                traj_p,
+                sprof_p,
+                args.vertical_emphasis,
+                args.max_points,
+            )
+            results.append((wmo, df))
+        except Exception as e:
+            log(f"  [WARN] Skipped parsing WMO {wmo}: {e}")
+
+    if not results:
+        log("\n[EXIT] No valid float datasets processed.")
+        return
+
+    results.sort(key=lambda item: item[0])
+
+    # 1. Write combined breadcrumb CSV with ISO Time column for RenderablePointCloud
+    csv_name = "argo_fleet_breadcrumbs.csv"
+    csv_path = args.output_dir / csv_name
+    combined_df = pd.concat([df for _, df in results], ignore_index=True)
+    combined_df["Time"] = combined_df["datetime"].dt.strftime("%Y-%m-%dT%H:%M:%S")
+    export_cols = [
+        "X", "Y", "Z", "Time", "wmo_id", "cycle",
+        "Velocity_cms", "Depth_m", "Temperature_C", "Salinity_PSU",
+        "Oxygen_umolkg", "Chlorophyll_mgm3", "Nitrate_umolkg", "pH"
+    ]
+    combined_df[export_cols].to_csv(csv_path, index=False, float_format="%.4f")
+
+    # 2. Write lightweight wake keyframes if enabled
+    if include_wakes:
+        wakes_dir = args.output_dir / "wakes"
+        wakes_dir.mkdir(parents=True, exist_ok=True)
+        for wmo_id, df in tqdm(results, desc="Building Wakes  ", unit="float"):
+            write_wake_keyframes_asset(wakes_dir, wmo_id, df)
+
+    # 3. Write Colormap & Master Asset
+    cmap_path = write_colormap_file(args.output_dir)
+    master_path = write_fleet_master_asset(
+        args.output_dir,
+        csv_filename=csv_name,
+        cmap_filename=cmap_path.name,
+        float_dfs=results,
+        vertical_emphasis=args.vertical_emphasis,
+        fade_in_days=args.fade_in_days,
+        wake_fraction=args.wake_length,
+        include_animated_wakes=include_wakes,
+        ocean_asset_path=ocean_asset,
+    )
+
+    total_pts = len(combined_df)
+    t_min_str = combined_df["Time"].min()
+    t_max_str = combined_df["Time"].max()
+    log("\n" + "=" * 72)
+    log(f"Built Global Fleet Bundle ({len(results)} floats, {total_pts:,} total vertices):")
+    log(f"  -> Master Asset : {master_path.resolve()}")
+    log(f"  -> Breadcrumbs  : {csv_name} ({csv_path.stat().st_size / (1024*1024):.2f} MB)")
+    log(f"  -> Time Range   : {t_min_str} to {t_max_str} (Fade-In: {args.fade_in_days} days)")
+    log("  -> Available Color Quantities in OpenSpace GUI (ColorMapping):")
+    for key, label, vmin, vmax in SCALAR_SPECS:
+        valid_pct = 100.0 * combined_df[key].notna().mean()
+        log(f"       * {key:<18} ({label}) [{vmin}..{vmax}] — {valid_pct:.1f}% active coverage")
+    log("=" * 72)
+
+
+if __name__ == "__main__":
+    main()

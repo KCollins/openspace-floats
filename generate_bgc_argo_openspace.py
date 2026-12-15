@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """
 Generate OpenSpace v0.22.0 scene graph (.asset), keyframe (.asset), wrapper,
-and master files for BGC-Argo floats using:
+and master files for Argo / BGC-Argo floats using:
   1. Authentic Argo Trajectory NetCDF files (<wmo>_Dtraj.nc / <wmo>_Rtraj.nc)
      from Ifremer GDAC for real measured cycle timestamps (JULD) & pressure (PRES)
-  2. UNESCO/Fofonoff pressure-to-depth conversion (exact latitude-dependent depth in meters)
-  3. Exact WGS84 ellipsoidal geodetic-to-ENU conversion + local-normal vertical emphasis
-  4. Automatic requiring & DEM Multiplier sync with ocean_earth.asset
+  2. Extrema-preserving trajectory sampling (default: 3500 pts) + 3600s trail
+     SampleInterval for fast loading without clipping dive peaks or troughs
+  3. UNESCO/Fofonoff pressure-to-depth conversion + WGS84 ellipsoidal ENU
+  4. Input list support (--input floats.txt) + top-level ocean_earth require
 """
 
 import argparse
@@ -48,20 +49,43 @@ def log(msg: str) -> None:
     print(msg, flush=True)
 
 
+def parse_wmo_inputs(floats_arg: str | None, input_file: Path | None) -> list[str]:
+    """Parse WMO float IDs from a text file (--input) and/or comma-separated string (-f)."""
+    wmos: list[str] = []
+
+    if input_file is not None:
+        if not input_file.exists():
+            raise FileNotFoundError(f"Input float list not found: {input_file.resolve()}")
+        for raw_line in input_file.read_text(encoding="utf-8").splitlines():
+            # Strip inline comments starting with '#'
+            clean_line = raw_line.split("#", 1)[0].strip()
+            if not clean_line:
+                continue
+            for token in clean_line.replace(";", ",").split(","):
+                tok = token.strip()
+                if tok:
+                    wmos.append(tok)
+
+    if floats_arg:
+        for token in floats_arg.split(","):
+            tok = token.strip()
+            if tok:
+                wmos.append(tok)
+
+    # Deduplicate while preserving order
+    return list(dict.fromkeys(wmos))
+
+
 def pressure_dbar_to_depth_m(pres_dbar: np.ndarray, lat_deg: np.ndarray) -> np.ndarray:
     """
     Convert sea pressure (dbar) to true geometric depth (meters) using the
-    UNESCO / Fofonoff & Millard (1983) algorithm, accounting for latitude-dependent
-    gravity and seawater compressibility.
+    UNESCO / Fofonoff & Millard (1983) algorithm.
     """
-    p = np.abs(np.asarray(pres_dbar, dtype=float))
+    p = np.maximum(np.asarray(pres_dbar, dtype=float), 0.0)
     sin_lat = np.sin(np.radians(np.asarray(lat_deg, dtype=float)))
     sin2 = sin_lat ** 2
 
-    # Gravity variation with latitude (m/s^2)
     g = 9.780318 * (1.0 + (5.2788e-3 + 2.36e-5 * sin2) * sin2) + 1.092e-6 * p
-
-    # Dynamic height anomaly polynomial for standard ocean
     x = (((-1.82e-15 * p + 2.279e-10) * p - 2.2512e-5) * p + 9.72659) * p
     return x / g
 
@@ -99,7 +123,7 @@ def geodetic_to_enu_local_emphasis(
     Vertical emphasis is applied strictly along each point's local WGS84
     ellipsoidal normal, eliminating both spherical burial and horizontal distortion.
     """
-    alt_m = -np.abs(depth_m) * vertical_emphasis
+    alt_m = -np.maximum(depth_m, 0.0) * vertical_emphasis
     x_ecef, y_ecef, z_ecef = geodetic_to_ecef_wgs84(lat_deg, lon_deg, alt_m)
 
     x0, y0, z0 = geodetic_to_ecef_wgs84(ref_lat_deg, ref_lon_deg, 0.0)
@@ -124,8 +148,9 @@ def geodetic_to_enu_local_emphasis(
     )
     return east, north, up
 
+
 def get_ssl_context() -> ssl.SSLContext:
-    """Use certifi CA bundle if available, falling back to unverified SSL for GDAC mirrors with incomplete intermediate chains."""
+    """Use certifi CA bundle if available, falling back to unverified SSL for GDAC mirrors."""
     try:
         import certifi
         return ssl.create_default_context(cafile=certifi.where())
@@ -135,32 +160,30 @@ def get_ssl_context() -> ssl.SSLContext:
         ctx.verify_mode = ssl.CERT_NONE
         return ctx
 
+
 def _resolve_float_dac(wmo_id: str, timeout: int = 30) -> str:
-    """Query Argovis lightweight metadata header to find the float's GDAC DAC name (e.g. aoml, coriolis)."""
+    """Query Argovis lightweight metadata header to find the float's GDAC DAC name."""
     url = f"https://argovis-api.colorado.edu/argo?platform={urllib.parse.quote(wmo_id)}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "OpenSpaceFloatAssetGen/3.0", "Accept": "application/json"},
+        headers={"User-Agent": "OpenSpaceFloatAssetGen/3.3", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout, context=get_ssl_context()) as resp:
         profiles = json.loads(resp.read().decode("utf-8"))
 
     if not profiles:
-        raise ValueError(f"No metadata found in Argovis for WMO {wmo_id}")
+        return "aoml"
 
-    # Argovis stores data_center or source info on profile metadata
     for prof in profiles:
         dc = prof.get("data_center")
         if dc:
             return str(dc).strip().lower()
-        # Fallback: parse from _id or source if present
         sources = prof.get("source", [])
         if isinstance(sources, list) and sources:
             for s in sources:
                 if isinstance(s, dict) and s.get("source"):
                     return str(s["source"]).strip().lower()
 
-    # Common BGC-Argo DAC fallback list if field name differs
     return "aoml"
 
 
@@ -169,21 +192,22 @@ def download_argo_trajectory_nc(
     data_dir: Path,
     refresh: bool = False,
 ) -> Path:
-    """
-    Download the authentic Argo Trajectory NetCDF file (<wmo>_Dtraj.nc or <wmo>_Rtraj.nc)
-    from Ifremer GDAC.
-    """
+    """Download <wmo>_Dtraj.nc or <wmo>_Rtraj.nc from Ifremer GDAC."""
     for suffix in ("Dtraj", "Rtraj"):
         cached = data_dir / f"{wmo_id}_{suffix}.nc"
         if cached.exists() and not refresh:
             log(f"  -> Using cached trajectory NetCDF: {cached.resolve()}")
             return cached
 
-    dac = _resolve_float_dac(wmo_id)
-    log(f"  -> Resolved DAC for WMO {wmo_id}: '{dac}'")
+    try:
+        dac = _resolve_float_dac(wmo_id)
+        log(f"  -> Resolved DAC for WMO {wmo_id}: '{dac}'")
+    except Exception:
+        dac = "aoml"
 
-    # Try resolved DAC first, then standard BGC-Argo DACs
-    candidate_dacs = list(dict.fromkeys([dac, "aoml", "coriolis", "csiro", "bodc", "jma", "incois"]))
+    candidate_dacs = list(dict.fromkeys([
+        dac, "aoml", "coriolis", "csiro", "bodc", "jma", "incois", "kma", "meds", "nmdis"
+    ]))
     last_err = None
 
     for d in candidate_dacs:
@@ -193,7 +217,7 @@ def download_argo_trajectory_nc(
             dest_path = data_dir / nc_name
             try:
                 log(f"     [DEBUG] Trying {url} ...")
-                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFloatAssetGen/3.0"})
+                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFloatAssetGen/3.3"})
                 t0 = time.perf_counter()
                 with urllib.request.urlopen(req, timeout=60, context=get_ssl_context()) as resp:
                     data = resp.read()
@@ -212,7 +236,10 @@ def download_argo_trajectory_nc(
 
 def _read_netcdf_variables(nc_path: Path) -> dict[str, np.ndarray]:
     """Read key trajectory arrays from an Argo _traj.nc file using netCDF4, xarray, or scipy."""
-    wanted = ["JULD", "JULD_QC", "PRES", "PRES_ADJUSTED", "LATITUDE", "LONGITUDE", "POSITION_QC", "CYCLE_NUMBER", "MEASUREMENT_CODE"]
+    wanted = [
+        "JULD", "JULD_QC", "PRES", "PRES_ADJUSTED",
+        "LATITUDE", "LONGITUDE", "POSITION_QC", "CYCLE_NUMBER", "MEASUREMENT_CODE"
+    ]
 
     try:
         import netCDF4 as nc
@@ -256,18 +283,49 @@ def _read_netcdf_variables(nc_path: Path) -> dict[str, np.ndarray]:
         ) from e
 
 
+def _extrema_preserving_downsample(df: pd.DataFrame, max_points: int) -> pd.DataFrame:
+    """
+    Downsample trajectory points ONLY when len(df) > max_points while strictly
+    preserving surface fixes, local depth extrema, and rapid ascent/descent transitions.
+    """
+    n = len(df)
+    if max_points <= 0 or n <= max_points:
+        return df
+
+    depth = df["depth_m"].to_numpy()
+    must_keep = np.zeros(n, dtype=bool)
+    must_keep[0] = True
+    must_keep[-1] = True
+
+    must_keep |= (depth <= 5.0)
+
+    d_prev = np.diff(depth, prepend=depth[0])
+    d_next = np.diff(depth, append=depth[-1])
+    is_extremum = ((d_prev >= 0) & (d_next <= 0) & (np.abs(d_prev) + np.abs(d_next) > 20.0)) | (
+        (d_prev <= 0) & (d_next >= 0) & (np.abs(d_prev) + np.abs(d_next) > 20.0)
+    )
+    must_keep |= is_extremum
+
+    rapid_change = (np.abs(d_prev) > 25.0) | (np.abs(d_next) > 25.0)
+    must_keep |= rapid_change
+
+    kept_indices = np.where(must_keep)[0]
+    remaining_budget = max_points - len(kept_indices)
+    if remaining_budget > 0:
+        unselected = np.where(~must_keep)[0]
+        if len(unselected) > 0:
+            filler_idx = unselected[np.linspace(0, len(unselected) - 1, min(remaining_budget, len(unselected)), dtype=int)]
+            kept_indices = np.unique(np.concatenate([kept_indices, filler_idx]))
+
+    return df.iloc[kept_indices].reset_index(drop=True)
+
+
 def load_real_argo_trajectory(
     nc_path: Path,
-    max_points: int = 4500,
+    max_points: int = 3500,
+    surface_clearance_m: float = 1.0,
 ) -> pd.DataFrame:
-    """
-    Parse real Argo trajectory telemetry (JULD, PRES/PRES_ADJUSTED, LATITUDE, LONGITUDE):
-      - Uses PRES_ADJUSTED when valid, falling back to real-time PRES.
-      - Converts JULD (days since 1950-01-01 UTC) to exact UTC timestamps.
-      - Interpolates horizontal (lat, lon) smoothly across subsurface pressure
-        measurements between actual surface GPS fixes (unwrapping antimeridian).
-      - Converts sea pressure (dbar) to true geometric depth (m) via UNESCO formula.
-    """
+    """Parse real Argo trajectory telemetry (JULD, PRES/PRES_ADJUSTED, LATITUDE, LONGITUDE)."""
     vars_dict = _read_netcdf_variables(nc_path)
     if "JULD" not in vars_dict:
         raise ValueError(f"NetCDF file {nc_path.name} has no JULD timestamp variable.")
@@ -278,22 +336,20 @@ def load_real_argo_trajectory(
     pres_raw = vars_dict["PRES"].astype(float) if "PRES" in vars_dict else np.full(n, np.nan)
     if "PRES_ADJUSTED" in vars_dict:
         pres_adj = vars_dict["PRES_ADJUSTED"].astype(float)
-        pres = np.where(np.isfinite(pres_adj) & (pres_adj < 90000), pres_adj, pres_raw)
+        pres = np.where(np.isfinite(pres_adj) & (np.abs(pres_adj) < 12000), pres_adj, pres_raw)
     else:
         pres = pres_raw
 
     lat = vars_dict["LATITUDE"].astype(float) if "LATITUDE" in vars_dict else np.full(n, np.nan)
     lon = vars_dict["LONGITUDE"].astype(float) if "LONGITUDE" in vars_dict else np.full(n, np.nan)
-    cycle = vars_dict["CYCLE_NUMBER"].astype(int) if "CYCLE_NUMBER" in vars_dict else np.zeros(n, dtype=int)
+    cycle = vars_dict["CYCLE_NUMBER"].astype(int) if "CYCLE_NUMBER" in vars_dict else np.ones(n, dtype=int)
     mcode = vars_dict["MEASUREMENT_CODE"].astype(int) if "MEASUREMENT_CODE" in vars_dict else np.zeros(n, dtype=int)
 
-    # Filter out fill values (Argo uses 99999.0 for missing JULD/PRES/LAT/LON)
-    valid_time = np.isfinite(juld) & (juld > 0) & (juld < 90000)
-    pres = np.where(np.isfinite(pres) & (np.abs(pres) < 90000), pres, np.nan)
+    valid_time = np.isfinite(juld) & (juld > 0) & (juld < 90000) & (cycle >= 1)
+    pres = np.where(np.isfinite(pres) & (pres > -10.0) & (pres < 12000.0), pres, np.nan)
     lat = np.where(np.isfinite(lat) & (np.abs(lat) <= 90.0), lat, np.nan)
     lon = np.where(np.isfinite(lon) & (np.abs(lon) <= 360.0), lon, np.nan)
 
-    # Surface GPS fixes (measurement codes 700-799 or any valid lat/lon) have depth = 0 dbar
     is_surface_fix = np.isfinite(lat) & np.isfinite(lon) & np.isnan(pres)
     pres = np.where(is_surface_fix, 0.0, pres)
 
@@ -308,7 +364,6 @@ def load_real_argo_trajectory(
 
     df = df.sort_values("juld").reset_index(drop=True)
 
-    # Unwrap longitude continuously before interpolating subsurface drift between GPS fixes
     valid_gps = df["lat"].notna() & df["lon"].notna()
     if valid_gps.sum() < 2:
         raise ValueError(f"Fewer than 2 valid GPS fixes found in {nc_path.name}")
@@ -318,28 +373,27 @@ def load_real_argo_trajectory(
     lon_unwrapped[gps_indices] = np.degrees(np.unwrap(np.radians(lon_unwrapped[gps_indices])))
     df["lon_unwrapped"] = lon_unwrapped
 
-    # Interpolate lat/lon across subsurface pressure measurements using JULD time
     df = df.set_index("juld")
     df["lat"] = df["lat"].interpolate(method="index", limit_direction="both")
     df["lon_unwrapped"] = df["lon_unwrapped"].interpolate(method="index", limit_direction="both")
     df = df.reset_index()
 
-    # Wrap longitude back into [-180, 180]
     df["lon"] = ((df["lon_unwrapped"] + 180.0) % 360.0) - 180.0
 
-    # Keep rows that have a real measured pressure (either subsurface telemetry or 0 dbar surface fix)
     df = df.dropna(subset=["pres", "lat", "lon"]).copy()
     df["pres"] = np.clip(df["pres"], 0.0, None)
     df["datetime"] = ARGO_EPOCH + pd.to_timedelta(df["juld"], unit="D")
     df = df.sort_values("datetime").drop_duplicates(subset=["datetime"]).reset_index(drop=True)
 
-    # Convert sea pressure (dbar) -> true geometric depth (m)
-    df["depth_m"] = pressure_dbar_to_depth_m(df["pres"].to_numpy(), df["lat"].to_numpy())
+    raw_depth_m = pressure_dbar_to_depth_m(df["pres"].to_numpy(), df["lat"].to_numpy())
+    df["depth_m"] = np.maximum(raw_depth_m, surface_clearance_m)
 
-    # Decimate evenly if trajectory has tens of thousands of points so OpenSpace loads fast
-    if max_points > 100 and len(df) > max_points:
-        keep_idx = np.unique(np.linspace(0, len(df) - 1, max_points, dtype=int))
-        df = df.iloc[keep_idx].reset_index(drop=True)
+    raw_count = len(df)
+    df = _extrema_preserving_downsample(df, max_points=max_points)
+    if len(df) < raw_count:
+        log(f"  -> Extrema-preserving sample: {len(df):,} / {raw_count:,} points kept")
+    else:
+        log(f"  -> Full resolution trajectory: {len(df):,} telemetry points kept")
 
     return df
 
@@ -352,10 +406,7 @@ def create_wrapper_asset(
     vertical_emphasis: float,
     ocean_asset_path: str | None = "scene/solarsystem/planets/earth/ocean/ocean_earth",
 ) -> Path:
-    """
-    Create BGC_Argo_Wrapper.asset anchored at WGS84 sea level (ref_lat, ref_lon),
-    requiring ocean_earth.asset and syncing GEBCO_2026_Bathymetry_DEM's Multiplier.
-    """
+    """Create BGC_Argo_Wrapper.asset anchored at WGS84 sea level (ref_lat, ref_lon)."""
     lat0 = np.radians(ref_lat)
     lon0 = np.radians(ref_lon)
 
@@ -408,7 +459,7 @@ local verticalScaleWrapper = {{
         }}
     }},
     GUI = {{
-        Name = "BGC-Argo Control Wrapper ({vertical_emphasis}x)",
+        Name = "Argo Control Wrapper ({vertical_emphasis}x)",
         Path = "/Float Tracks/{vessel_name}"
     }}
 }}
@@ -430,7 +481,7 @@ end)
 asset.export(verticalScaleWrapper)
 
 asset.meta = {{
-    Name = "BGC Argo Scale Wrapper (Emphasis: {vertical_emphasis}x)",
+    Name = "Argo Scale Wrapper (Emphasis: {vertical_emphasis}x)",
     Description = [[Provides WGS84 tangent-plane frame and syncs GEBCO 2026 bathymetry multiplier for real trajectory floats.]],
     Author = "OpenSpace Team",
     URL = "https://www.openspaceproject.com"
@@ -446,6 +497,7 @@ def create_openspace_asset(
     float_id: str,
     output_dir: Path,
     vessel_name: str,
+    trail_sample_interval: int = 3600,
     is_bgc: bool = True,
 ) -> Path:
     t_min = df["datetime"].min()
@@ -453,9 +505,6 @@ def create_openspace_asset(
     start_time = t_min.strftime("%Y-%m-%dT%H:%M:%S.00Z")
     end_time = t_max.strftime("%Y-%m-%dT%H:%M:%S.00Z")
     mid_time = (t_min + (t_max - t_min) / 2).strftime("%Y-%m-%dT%H:%M:%S.00Z")
-
-    mission_seconds = max((t_max - t_min).total_seconds(), 3600.0)
-    sample_interval = max(1800, int(mission_seconds / 4000))
 
     color_spec = "{ 0.0, 0.85, 0.65 }" if is_bgc else "{ 1.0, 0.5, 0.0 }"
 
@@ -538,8 +587,9 @@ local floatTrail = {{
         Color = {color_spec},
         StartTime = "{start_time}",
         EndTime = "{end_time}",
-        SampleInterval = {sample_interval},
-        EnableFade = false
+        SampleInterval = {trail_sample_interval},
+        EnableFade = false,
+        EnableSpline = false
     }},
     GUI = {{
         Name = "{float_id} Trail",
@@ -604,7 +654,7 @@ def create_openspace_keyframes(
     lines.append('asset.export("keyframes", keyframes)\n')
 
     meta = f'''asset.meta = {{
-  Name = "BGC Float Real Trajectory: {float_id}",
+  Name = "Argo Real Trajectory: {float_id}",
   Description = [[WGS84 ENU real Argo _traj.nc trajectory keyframes for float {float_id} ({cruise}).]],
   Author = "OpenSpace Team",
   URL = "https://www.openspaceproject.com"
@@ -616,21 +666,35 @@ def create_openspace_keyframes(
     return keyframe_path
 
 
-def create_master_asset(float_ids: list[str], output_dir: Path) -> Path:
+def create_master_asset(
+    float_ids: list[str],
+    output_dir: Path,
+    ocean_asset_path: str | None = "scene/solarsystem/planets/earth/ocean/ocean_earth",
+) -> Path:
+    ocean_require_block = (
+        f'local oceanBathymetry = asset.require("{ocean_asset_path}")\n'
+        if ocean_asset_path
+        else ""
+    )
+    ocean_export_block = (
+        'asset.export("oceanBathymetry", oceanBathymetry)\n'
+        if ocean_asset_path
+        else ""
+    )
     requires_block = "\n".join(
         f'local float_{fid} = asset.require("./{fid}.asset")' for fid in float_ids
     )
 
-    master_template = f"""local wrapper = asset.require("./BGC_Argo_Wrapper.asset")
+    master_template = f"""{ocean_require_block}local wrapper = asset.require("./BGC_Argo_Wrapper.asset")
 
--- Load all float trajectories (wrapper initializes ocean_earth and syncs DEM multiplier first)
+-- Load all float trajectories (ocean_earth 3D bathymetry & DEM multiplier initialize first)
 {requires_block}
 
-asset.export("wrapper", wrapper)
+{ocean_export_block}asset.export("wrapper", wrapper)
 
 asset.meta = {{
-    Name = "BGC-Argo Floats Master Loader",
-    Description = [[Loads 3D ocean bathymetry and real Argo _traj.nc trajectories with WGS84 local-normal depth emphasis.]],
+    Name = "Argo Floats Master Loader",
+    Description = [[Loads 3D ocean bathymetry (ocean_earth) and real Argo _traj.nc trajectories with WGS84 local-normal depth emphasis.]],
     Author = "OpenSpace Team",
     URL = "https://www.openspaceproject.com"
 }}
@@ -645,16 +709,24 @@ def main() -> None:
         description="Convert real Argo Trajectory NetCDF (_Dtraj.nc/_Rtraj.nc) files into OpenSpace v0.22.0 assets."
     )
     parser.add_argument(
-        "-f", "--floats", type=str, default="5904663,5906236",
-        help="Comma-separated WMO IDs for BGC-Argo floats (default: 5904663,5906236)"
+        "-i", "--input", type=Path, default=None,
+        help="Path to text file containing WMO float IDs (one per line or comma-separated; '#' comments allowed)"
+    )
+    parser.add_argument(
+        "-f", "--floats", type=str, default=None,
+        help="Comma-separated WMO IDs for Argo floats (used if --input is omitted, or merged with --input)"
     )
     parser.add_argument(
         "-v", "--vertical-emphasis", type=float, default=10.0,
         help="Vertical emphasis factor along local WGS84 normal & DEM Multiplier (default: 10.0)"
     )
     parser.add_argument(
-        "-m", "--max-points", type=int, default=4500,
-        help="Max trajectory telemetry points kept per float for fast OpenSpace loading (default: 4500)"
+        "-m", "--max-points", type=int, default=3500,
+        help="Max trajectory telemetry points per float via extrema-preserving sampling (default: 3500)"
+    )
+    parser.add_argument(
+        "-s", "--sample-interval", type=int, default=3600,
+        help="RenderableTrailTrajectory SampleInterval in seconds (default: 3600 = 1 hour)"
     )
     parser.add_argument(
         "-d", "--data-dir", type=Path, default=Path("Data"),
@@ -674,7 +746,7 @@ def main() -> None:
     )
     parser.add_argument(
         "--no-require-ocean", action="store_true",
-        help="Do not add asset.require(...) for ocean_earth in BGC_Argo_Wrapper.asset"
+        help="Do not add asset.require(...) for ocean_earth in BGC_Argo_Master.asset / Wrapper"
     )
     parser.add_argument(
         "--refresh", action="store_true",
@@ -682,23 +754,28 @@ def main() -> None:
     )
     args = parser.parse_args()
 
+    # Fall back to default floats only if neither --input nor --floats was specified
+    floats_arg = args.floats if (args.floats or args.input) else "5904663,5906236"
+    wmo_list = parse_wmo_inputs(floats_arg, args.input)
+    if not wmo_list:
+        log("[EXIT] No WMO float IDs provided via --input or --floats.")
+        return
+
     ocean_asset = None if args.no_require_ocean else args.ocean_asset
 
     log("=" * 72)
-    log("OpenSpace v0.22.0 BGC-Argo Asset Generator (Real _traj.nc + UNESCO Depth)")
+    log("OpenSpace v0.22.0 Argo Asset Generator (Real _traj.nc + UNESCO Depth)")
     log(f"Python: {sys.version.split()[0]} | CWD: {Path.cwd()}")
     log(
-        f"Args  : floats={args.floats} | emphasis={args.vertical_emphasis}x | "
-        f"max_points={args.max_points} | ocean={ocean_asset}"
+        f"Args  : count={len(wmo_list)} floats | emphasis={args.vertical_emphasis}x | "
+        f"max_points={args.max_points} | sample_interval={args.sample_interval}s"
     )
     log("=" * 72)
 
     args.data_dir.mkdir(parents=True, exist_ok=True)
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
-    wmo_list = [w.strip() for w in args.floats.split(",") if w.strip()]
     datasets = []
-
     for wmo in wmo_list:
         log(f"\n--- Processing WMO {wmo} (Real GDAC Trajectory NetCDF) ---")
         try:
@@ -744,26 +821,38 @@ def main() -> None:
         df["north_m"] = north
         df["up_m"] = up
 
+        surface_count = int((df["depth_m"] <= 5.0).sum())
+        deep_count = int((df["depth_m"] >= 1500.0).sum())
         log(f"\n[{float_id}] Real trajectory telemetry points: {len(df):,}")
         log(f"  -> Mission span  : {df['datetime'].min()} to {df['datetime'].max()}")
         log(f"  -> Cycles covered: {int(df['cycle'].min())} to {int(df['cycle'].max())}")
-        log(f"  -> Lat / Lon span: {df['lat'].min():.2f}°..{df['lat'].max():.2f}° N, {df['lon'].min():.2f}°..{df['lon'].max():.2f}° E")
+        log(f"  -> Surface / Deep: {surface_count} surface fixes (<=5m), {deep_count} deep points (>=1500m)")
         log(f"  -> True Depth    : {df['depth_m'].min():.1f} m to {df['depth_m'].max():.1f} m (UNESCO from PRES)")
-        log(f"  -> Local Z span  : {df['up_m'].min():.1f} m to {df['up_m'].max():.1f} m")
+        log(f"  -> Local Z span  : {df['up_m'].min():.1f} m to {df['up_m'].max():.1f} m (all <= 0 m below sea level)")
 
-        asset_path = create_openspace_asset(df, float_id, args.output_dir, vessel_name=args.group)
+        asset_path = create_openspace_asset(
+            df,
+            float_id,
+            args.output_dir,
+            vessel_name=args.group,
+            trail_sample_interval=args.sample_interval,
+        )
         keyframe_path = create_openspace_keyframes(df, float_id, args.output_dir, cruise=args.group)
         size_kb = keyframe_path.stat().st_size / 1024.0
         log(f"  -> Wrote: {asset_path.name}, {keyframe_path.name} ({size_kb:.1f} KB)")
         processed_ids.append(float_id)
 
-    master_path = create_master_asset(processed_ids, args.output_dir)
+    master_path = create_master_asset(
+        processed_ids,
+        args.output_dir,
+        ocean_asset_path=ocean_asset,
+    )
     log(f"\n[Master] Wrote {master_path.resolve()}")
     log("=" * 72)
     log("Ready! Load 'Assets/BGC_Argo_Master.asset' in OpenSpace:")
-    log(f"  - Source               : Authentic GDAC _Dtraj.nc / _Rtraj.nc + UNESCO Depth")
+    log(f"  - Master Requires      : {ocean_asset or 'Disabled (--no-require-ocean)'}")
     log(f"  - Vertical Emphasis    : {args.vertical_emphasis}x (Synced with GEBCO_2026_Bathymetry_DEM)")
-    log("  - GUI Start/End Buttons: Active on Position & Model nodes")
+    log(f"  - Trail SampleInterval : {args.sample_interval}s | Max Points: {args.max_points}")
     log("  - Console shortcut to fly straight to a float:")
     for fid in processed_ids:
         log(f"      jumpTo_{fid}()")
