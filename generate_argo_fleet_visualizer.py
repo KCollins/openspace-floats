@@ -7,20 +7,16 @@ visualizations from a list of Argo / BGC-Argo WMO IDs (--input floats.txt):
   2. Parses HDF5/NetCDF files sequentially on the main thread (eliminates
      libhdf5 / netCDF4 multi-thread segfaults).
   3. Computes UNESCO geometric depth (m) and geodesic 3D speed (cm/s) at every
-     telemetry step, plus merges BGC variables (Temperature, Salinity, Oxygen,
-     Chlorophyll, Nitrate, pH) onto active profile legs (leaving unmeasured
-     parking drift as NaN -> rendered in dim gray via NoDataColor).
+     telemetry step, plus merges core & BGC variables (Temperature, Salinity,
+     Oxygen, Chlorophyll-a, Nitrate, pH, Optical Backscatter BBP700/532/470 +
+     Unified BBP, PAR, Downwelling Irradiance 380/412/490, CDOM, and Log10
+     transforms for optical/bloom dynamic range) onto active profile legs.
   4. Buckets points into chronological time slices (default: 30-day bins) and
      wraps each slice in OpenSpace's native SceneGraphNode `TimeFrameInterval`
-     (`Start = slice_start`, `End = "2099-01-01T00:00:00.00Z"`):
-       - Jumping before a float's deployment (e.g. 1900) hides all future dots.
-       - Playing forward reveals each slice chronologically so the ocean
-         progressively fills up with color-mapped BGC-Argo dots over time!
+     (`Start = slice_start`, `End = "2099-01-01T00:00:00.00Z"`).
   5. Registers one-click GUI Actions in OpenSpace (`/Argo Fleet/Color Variable`,
-     `/Argo Fleet/Dot Appearance`, and `/Argo Fleet/Vertical Emphasis`) plus a
-     console helper `setArgoVerticalEmphasis(multiplier)` so both the GEBCO
-     bathymap multiplier and the Argo breadcrumb radial depth rescale together
-     to any continuous multiplier value!
+     `/Argo Fleet/Color Scale Mode`, `/Argo Fleet/Dot Appearance`, and
+     `/Argo Fleet/Vertical Emphasis`) synced with GEBCO bathymetry.
 """
 
 import argparse
@@ -52,15 +48,50 @@ WGS84_E2 = 1.0 - (WGS84_B ** 2) / (WGS84_A ** 2)  # First eccentricity squared
 
 ARGO_EPOCH = pd.Timestamp("1950-01-01T00:00:00Z")
 
+# (csv_column, human_label, default_vmin, default_vmax)
+# Linear ranges are tuned for upper-ocean / surface-bloom visibility;
+# Log10_* variants expose full water-column dynamic range.
 SCALAR_SPECS = [
-    ("Velocity_cms", "Velocity (cm/s)", 0.0, 40.0),
-    ("Depth_m", "Depth (m)", 0.0, 2000.0),
-    ("Temperature_C", "Temperature (C)", -2.0, 28.0),
-    ("Salinity_PSU", "Salinity (PSU)", 33.0, 37.0),
-    ("Oxygen_umolkg", "Dissolved Oxygen (umol/kg)", 50.0, 350.0),
-    ("Chlorophyll_mgm3", "Chlorophyll-a (mg/m3)", 0.0, 3.0),
-    ("Nitrate_umolkg", "Nitrate (umol/kg)", 0.0, 35.0),
-    ("pH", "pH (Total)", 7.6, 8.2),
+    ("Velocity_cms",       "Velocity (cm/s)",                 0.0,    40.0),
+    ("Depth_m",            "Depth (m)",                       0.0,  2000.0),
+    ("Temperature_C",      "Temperature (C)",                -2.0,    28.0),
+    ("Salinity_PSU",       "Salinity (PSU)",                 33.0,    37.0),
+    ("Oxygen_umolkg",      "Dissolved Oxygen (umol/kg)",     50.0,   350.0),
+    ("Chlorophyll_mgm3",   "Chlorophyll-a (mg/m3)",           0.0,     2.5),
+    ("Log10_Chlorophyll",  "Log10 Chlorophyll-a (mg/m3)",    -2.0,     0.8),
+    ("Nitrate_umolkg",     "Nitrate (umol/kg)",               0.0,    35.0),
+    ("pH",                 "pH (Total)",                      7.6,     8.2),
+    ("BBP_Unified_m1",     "Backscatter Unified 700nm (1/m)", 0.0002,  0.0045),
+    ("Log10_BBP_Unified",  "Log10 Backscatter Unified (1/m)",-3.8,    -2.0),
+    ("BBP700_m1",          "Backscatter BBP700 (1/m)",        0.0002,  0.0045),
+    ("Log10_BBP700",       "Log10 Backscatter BBP700 (1/m)", -3.8,    -2.0),
+    ("BBP532_m1",          "Backscatter BBP532 (1/m)",        0.0003,  0.0060),
+    ("BBP470_m1",          "Backscatter BBP470 (1/m)",        0.0003,  0.0070),
+    ("PAR_umolm2s",        "PAR (umol photons/m2/s)",         0.0,   400.0),
+    ("Log10_PAR",          "Log10 PAR (umol photons/m2/s)",  -1.0,     3.2),
+    ("Irradiance490_Wm2nm","Downwelling Irrad 490nm (W/m2/nm)", 0.0,   0.50),
+    ("Log10_Irradiance490","Log10 Irrad 490nm (W/m2/nm)",    -3.5,     0.1),
+    ("Irradiance412_Wm2nm","Downwelling Irrad 412nm (W/m2/nm)", 0.0,   0.45),
+    ("Irradiance380_Wm2nm","Downwelling Irrad 380nm (W/m2/nm)", 0.0,   0.35),
+    ("CDOM_ppb",           "CDOM Fluorescence (ppb QSE)",     0.0,     5.0),
+]
+
+SPROF_INTERP_COLS = [
+    "Temperature_C",
+    "Salinity_PSU",
+    "Oxygen_umolkg",
+    "Chlorophyll_mgm3",
+    "Nitrate_umolkg",
+    "pH",
+    "BBP700_m1",
+    "BBP532_m1",
+    "BBP470_m1",
+    "BBP_Unified_m1",
+    "PAR_umolm2s",
+    "Irradiance490_Wm2nm",
+    "Irradiance412_Wm2nm",
+    "Irradiance380_Wm2nm",
+    "CDOM_ppb",
 ]
 
 
@@ -146,7 +177,7 @@ def _resolve_float_dac(wmo_id: str, timeout: int = 20) -> str:
     url = f"https://argovis-api.colorado.edu/argo?platform={urllib.parse.quote(wmo_id)}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "OpenSpaceFleetGen/2.4", "Accept": "application/json"},
+        headers={"User-Agent": "OpenSpaceFleetGen/2.5", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout, context=get_ssl_context()) as resp:
         profiles = json.loads(resp.read().decode("utf-8"))
@@ -190,7 +221,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
                 url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{nc_name}"
                 dest = data_dir / nc_name
                 try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.4"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.5"})
                     with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                         dest.write_bytes(resp.read())
                         traj_path = dest
@@ -209,7 +240,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
         for d in search_dacs:
             url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{wmo_id}_Sprof.nc"
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.4"})
+                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.5"})
                 with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                     sprof_cached.write_bytes(resp.read())
                     sprof_path = sprof_cached
@@ -258,20 +289,38 @@ def _read_nc_vars(nc_path: Path, wanted: list[str]) -> dict[str, np.ndarray]:
         return out
 
 
+def _safe_log10(arr: np.ndarray, min_positive: float = 1e-6) -> np.ndarray:
+    """Compute base-10 logarithm for strictly positive finite values; else NaN."""
+    vals = np.asarray(arr, dtype=float)
+    out = np.full(vals.shape, np.nan, dtype=float)
+    mask = np.isfinite(vals) & (vals > min_positive)
+    out[mask] = np.log10(vals[mask])
+    return out
+
+
 def _extract_sprof_lookup(sprof_path: Path | None) -> pd.DataFrame | None:
-    """Extract (cycle, pres, TEMP, PSAL, DOXY, CHLA, NITRATE, PH) from _Sprof.nc."""
+    """Extract core & BGC variables (including BBP wavelengths, PAR, Irradiance, CDOM) from _Sprof.nc."""
     if sprof_path is None or not sprof_path.exists():
         return None
 
-    wanted = [
-        "CYCLE_NUMBER", "PRES", "PRES_ADJUSTED",
-        "TEMP", "TEMP_ADJUSTED",
-        "PSAL", "PSAL_ADJUSTED",
-        "DOXY", "DOXY_ADJUSTED",
-        "CHLA", "CHLA_ADJUSTED",
-        "NITRATE", "NITRATE_ADJUSTED",
-        "PH_IN_SITU_TOTAL", "PH_IN_SITU_TOTAL_ADJUSTED",
+    base_vars = [
+        "PRES",
+        "TEMP",
+        "PSAL",
+        "DOXY",
+        "CHLA",
+        "NITRATE",
+        "PH_IN_SITU_TOTAL",
+        "BBP700",
+        "BBP532",
+        "BBP470",
+        "DOWNWELLING_PAR",
+        "DOWN_IRRADIANCE490",
+        "DOWN_IRRADIANCE412",
+        "DOWN_IRRADIANCE380",
+        "CDOM",
     ]
+    wanted = ["CYCLE_NUMBER"] + [name for b in base_vars for name in (b, f"{b}_ADJUSTED")]
     v = _read_nc_vars(sprof_path, wanted)
     if "CYCLE_NUMBER" not in v or "PRES" not in v:
         return None
@@ -295,6 +344,26 @@ def _extract_sprof_lookup(sprof_path: Path | None) -> pd.DataFrame | None:
     nitr_2d = best_2d("NITRATE")
     ph_2d = best_2d("PH_IN_SITU_TOTAL")
 
+    bbp700_2d = best_2d("BBP700")
+    bbp532_2d = best_2d("BBP532")
+    bbp470_2d = best_2d("BBP470")
+    # Spectral power-law normalization (slope eta = 1.0) to equivalent 700 nm BBP
+    bbp_unified_2d = np.where(
+        np.isfinite(bbp700_2d),
+        bbp700_2d,
+        np.where(
+            np.isfinite(bbp532_2d),
+            bbp532_2d * (532.0 / 700.0),
+            np.where(np.isfinite(bbp470_2d), bbp470_2d * (470.0 / 700.0), np.nan),
+        ),
+    )
+
+    par_2d = best_2d("DOWNWELLING_PAR")
+    irr490_2d = best_2d("DOWN_IRRADIANCE490")
+    irr412_2d = best_2d("DOWN_IRRADIANCE412")
+    irr380_2d = best_2d("DOWN_IRRADIANCE380")
+    cdom_2d = best_2d("CDOM")
+
     cyc_2d = np.repeat(cycles[:, None], n_levels, axis=1)
     valid = np.isfinite(pres_2d) & (pres_2d >= 0) & (cyc_2d >= 1)
 
@@ -307,6 +376,15 @@ def _extract_sprof_lookup(sprof_path: Path | None) -> pd.DataFrame | None:
         "Chlorophyll_mgm3": chla_2d[valid],
         "Nitrate_umolkg": nitr_2d[valid],
         "pH": ph_2d[valid],
+        "BBP700_m1": bbp700_2d[valid],
+        "BBP532_m1": bbp532_2d[valid],
+        "BBP470_m1": bbp470_2d[valid],
+        "BBP_Unified_m1": bbp_unified_2d[valid],
+        "PAR_umolm2s": par_2d[valid],
+        "Irradiance490_Wm2nm": irr490_2d[valid],
+        "Irradiance412_Wm2nm": irr412_2d[valid],
+        "Irradiance380_Wm2nm": irr380_2d[valid],
+        "CDOM_ppb": cdom_2d[valid],
     })
     return df.sort_values(["cycle", "pres"]).reset_index(drop=True)
 
@@ -427,7 +505,7 @@ def parse_and_project_float(
     else:
         df["Velocity_cms"] = 0.0
 
-    for col in ("Temperature_C", "Salinity_PSU", "Oxygen_umolkg", "Chlorophyll_mgm3", "Nitrate_umolkg", "pH"):
+    for col in SPROF_INTERP_COLS:
         df[col] = np.nan
 
     sprof_df = _extract_sprof_lookup(sprof_path)
@@ -443,13 +521,20 @@ def parse_and_project_float(
             traj_pres = cyc_grp["pres"].to_numpy()
             idx_hits = cyc_grp.index.to_numpy()
 
-            for col in ("Temperature_C", "Salinity_PSU", "Oxygen_umolkg", "Chlorophyll_mgm3", "Nitrate_umolkg", "pH"):
+            for col in SPROF_INTERP_COLS:
                 vals = sp_cyc[col].to_numpy()
                 valid_v = np.isfinite(vals)
                 if valid_v.sum() >= 2:
                     df.loc[idx_hits, col] = np.interp(
                         traj_pres, sp_pres[valid_v], vals[valid_v], left=np.nan, right=np.nan
                     )
+
+    # Derived Log10 optical/bio channels for full-water-column dynamic range
+    df["Log10_Chlorophyll"] = _safe_log10(df["Chlorophyll_mgm3"].to_numpy(), min_positive=1e-4)
+    df["Log10_BBP_Unified"] = _safe_log10(df["BBP_Unified_m1"].to_numpy(), min_positive=1e-6)
+    df["Log10_BBP700"] = _safe_log10(df["BBP700_m1"].to_numpy(), min_positive=1e-6)
+    df["Log10_PAR"] = _safe_log10(df["PAR_umolm2s"].to_numpy(), min_positive=1e-3)
+    df["Log10_Irradiance490"] = _safe_log10(df["Irradiance490_Wm2nm"].to_numpy(), min_positive=1e-6)
 
     x, y, z = geodetic_to_ecef_wgs84_emphasized(
         df["lat"].to_numpy(),
@@ -498,11 +583,7 @@ def write_time_slice_csvs(
     for old in slices_dir.glob("*.csv"):
         old.unlink()
 
-    export_cols = [
-        "X", "Y", "Z", "wmo_id", "cycle",
-        "Velocity_cms", "Depth_m", "Temperature_C", "Salinity_PSU",
-        "Oxygen_umolkg", "Chlorophyll_mgm3", "Nitrate_umolkg", "pH"
-    ]
+    export_cols = ["X", "Y", "Z", "wmo_id", "cycle"] + [spec[0] for spec in SCALAR_SPECS]
 
     df_sorted = combined_df.sort_values("datetime").reset_index(drop=True)
     freq = f"{max(1, slice_days)}D"
@@ -515,7 +596,7 @@ def write_time_slice_csvs(
         label = bin_ts.strftime("%Y_%m_%d")
         slice_id = f"Argo_Slice_{idx:04d}_{label}"
         csv_name = f"slice_{idx:04d}_{label}.csv"
-        grp[export_cols].to_csv(slices_dir / csv_name, index=False, float_format="%.4f")
+        grp[export_cols].to_csv(slices_dir / csv_name, index=False, float_format="%.6g")
         iso_start = bin_ts.strftime("%Y-%m-%dT%H:%M:%S.00Z")
         slice_entries.append((slice_id, f"./slices/{csv_name}", iso_start))
 
@@ -532,8 +613,8 @@ def write_fleet_master_asset(
     """
     Create Argo_Fleet_Master.asset using OpenSpace's native SceneGraphNode
     TimeFrameInterval on chronological RenderablePointCloud slices + self-contained
-    GUI Actions (/Argo Fleet/Color Variable, /Argo Fleet/Dot Appearance, and
-    continuous /Argo Fleet/Vertical Emphasis rescaling synced with GEBCO bathymetry).
+    GUI Actions (/Argo Fleet/Color Variable, /Argo Fleet/Color Scale Mode,
+    /Argo Fleet/Dot Appearance, and /Argo Fleet/Vertical Emphasis).
     """
     ocean_req = f'local oceanBathymetry = asset.require("{ocean_asset_path}")\n' if ocean_asset_path else ""
     ocean_exp = 'asset.export("oceanBathymetry", oceanBathymetry)\n' if ocean_asset_path else ""
@@ -604,8 +685,6 @@ for i, filepath in ipairs(sliceFiles) do
     end
 end
 
--- Self-contained, sandbox-safe Lua command (uses only local variables + openspace.* API;
--- no dynamic code loading, file I/O, or global _G assignments that OpenSpace's strict _G metatable blocks).
 local SYNC_BATHYMAP_CMD = string.format([[
     local bathyProp = %q
     if not openspace.hasProperty(bathyProp) then
@@ -622,14 +701,36 @@ local SYNC_BATHYMAP_CMD = string.format([[
 ]], BATHYMETRY_MULT_PROP, BAKED_EMPHASIS)
 
 local COLOR_ACTIONS = {{
-    {{ id = "argo.color.velocity",    name = "Color By: Velocity (cm/s)",  param = "Velocity_cms" }},
-    {{ id = "argo.color.depth",       name = "Color By: Depth (m)",        param = "Depth_m" }},
-    {{ id = "argo.color.temperature", name = "Color By: Temperature (C)",  param = "Temperature_C" }},
-    {{ id = "argo.color.salinity",    name = "Color By: Salinity (PSU)",   param = "Salinity_PSU" }},
-    {{ id = "argo.color.oxygen",      name = "Color By: Dissolved Oxygen", param = "Oxygen_umolkg" }},
-    {{ id = "argo.color.chlorophyll", name = "Color By: Chlorophyll-a",    param = "Chlorophyll_mgm3" }},
-    {{ id = "argo.color.nitrate",     name = "Color By: Nitrate",          param = "Nitrate_umolkg" }},
-    {{ id = "argo.color.ph",          name = "Color By: pH (Total)",       param = "pH" }},
+    {{ id = "argo.color.velocity",       name = "Color By: Velocity (cm/s)",                param = "Velocity_cms" }},
+    {{ id = "argo.color.depth",          name = "Color By: Depth (m)",                      param = "Depth_m" }},
+    {{ id = "argo.color.temperature",    name = "Color By: Temperature (C)",                param = "Temperature_C" }},
+    {{ id = "argo.color.salinity",       name = "Color By: Salinity (PSU)",                 param = "Salinity_PSU" }},
+    {{ id = "argo.color.oxygen",         name = "Color By: Dissolved Oxygen",               param = "Oxygen_umolkg" }},
+    {{ id = "argo.color.chlorophyll",    name = "Color By: Chlorophyll-a (Surface Bloom)",  param = "Chlorophyll_mgm3" }},
+    {{ id = "argo.color.nitrate",        name = "Color By: Nitrate",                        param = "Nitrate_umolkg" }},
+    {{ id = "argo.color.ph",             name = "Color By: pH (Total)",                     param = "pH" }},
+    {{ id = "argo.color.bbp_unified",    name = "Color By: Backscatter Unified 700nm",      param = "BBP_Unified_m1" }},
+    {{ id = "argo.color.bbp700",         name = "Color By: Backscatter BBP700 (700 nm)",    param = "BBP700_m1" }},
+    {{ id = "argo.color.bbp532",         name = "Color By: Backscatter BBP532 (532 nm)",    param = "BBP532_m1" }},
+    {{ id = "argo.color.bbp470",         name = "Color By: Backscatter BBP470 (470 nm)",    param = "BBP470_m1" }},
+    {{ id = "argo.color.par",            name = "Color By: PAR (Downwelling)",              param = "PAR_umolm2s" }},
+    {{ id = "argo.color.irradiance490",  name = "Color By: Irradiance 490 nm",              param = "Irradiance490_Wm2nm" }},
+    {{ id = "argo.color.irradiance412",  name = "Color By: Irradiance 412 nm",              param = "Irradiance412_Wm2nm" }},
+    {{ id = "argo.color.irradiance380",  name = "Color By: Irradiance 380 nm",              param = "Irradiance380_Wm2nm" }},
+    {{ id = "argo.color.cdom",           name = "Color By: CDOM Fluorescence",              param = "CDOM_ppb" }},
+}}
+
+local SCALE_MODE_ACTIONS = {{
+    {{ id = "argo.scale.bbp_bloom",  name = "BBP Unified: Linear (Surface Blooms)",      param = "BBP_Unified_m1" }},
+    {{ id = "argo.scale.bbp_log",    name = "BBP Unified: Log10 (Full Water Column)",    param = "Log10_BBP_Unified" }},
+    {{ id = "argo.scale.bbp700_lin", name = "BBP700: Linear (Surface Blooms)",           param = "BBP700_m1" }},
+    {{ id = "argo.scale.bbp700_log", name = "BBP700: Log10 (Full Water Column)",         param = "Log10_BBP700" }},
+    {{ id = "argo.scale.chl_bloom",  name = "Chlorophyll-a: Linear (Surface Blooms)",    param = "Chlorophyll_mgm3" }},
+    {{ id = "argo.scale.chl_log",    name = "Chlorophyll-a: Log10 (Full Water Column)",  param = "Log10_Chlorophyll" }},
+    {{ id = "argo.scale.par_lin",    name = "PAR: Linear (Upper Euphotic)",              param = "PAR_umolm2s" }},
+    {{ id = "argo.scale.par_log",    name = "PAR: Log10 (Full Light Penetration)",       param = "Log10_PAR" }},
+    {{ id = "argo.scale.irr490_lin", name = "Irradiance 490nm: Linear (Surface)",        param = "Irradiance490_Wm2nm" }},
+    {{ id = "argo.scale.irr490_log", name = "Irradiance 490nm: Log10 (Attenuation)",     param = "Log10_Irradiance490" }},
 }}
 
 local STYLE_ACTIONS = {{
@@ -643,8 +744,9 @@ asset.onInitialize(function()
         openspace.addSceneGraphNode(node)
     end
 
-    -- 1. Color Variable Actions
     local sampleId = (#sliceNodes > 0) and sliceNodes[1].Identifier or "Argo_Slice_0000"
+
+    -- 1. Color Variable Actions
     for _, act in ipairs(COLOR_ACTIONS) do
         local cmd = string.format([[
             local suffixes = {{
@@ -672,7 +774,35 @@ asset.onInitialize(function()
         }})
     end
 
-    -- 2. Dot Appearance Actions
+    -- 2. Bio-Optical Scale Mode Actions (Linear Surface Bloom vs Log10 Full Water Column)
+    for _, act in ipairs(SCALE_MODE_ACTIONS) do
+        local cmd = string.format([[
+            local suffixes = {{
+                ".Renderable.Coloring.ColorMapping.Parameter",
+                ".Renderable.Coloring.ColorMapping.ColorParameter",
+                ".Renderable.ColorMapping.Parameter",
+                ".Renderable.ColorMapping.ColorParameter"
+            }}
+            for _, s in ipairs(suffixes) do
+                if openspace.hasProperty("Scene.%s" .. s) then
+                    openspace.setPropertyValue("Scene.Argo_Slice_*" .. s, "%s")
+                    return
+                end
+            end
+            openspace.printError("No ColorMapping parameter property found on Scene.%s")
+        ]], sampleId, act.param, sampleId)
+
+        openspace.action.registerAction({{
+            Identifier = act.id,
+            Name = act.name,
+            Command = cmd,
+            Documentation = "Toggle between linear surface-bloom scaling and Log10 full-depth scaling.",
+            GuiPath = "/Argo Fleet/Color Scale Mode",
+            IsLocal = true
+        }})
+    end
+
+    -- 3. Dot Appearance Actions
     for _, act in ipairs(STYLE_ACTIONS) do
         local styleCmd = string.format([[
             openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.Opacity", %.2f)
@@ -700,7 +830,7 @@ asset.onInitialize(function()
         }})
     end
 
-    -- 3. Sync Vertical Emphasis Action (reads GEBCO bathymap slider directly)
+    -- 4. Sync Vertical Emphasis Action (reads GEBCO bathymap slider directly)
     openspace.action.registerAction({{
         Identifier = "argo.emphasis.sync_to_bathymap",
         Name = "Sync Argo Depth to Bathymap Multiplier Slider",
@@ -722,6 +852,9 @@ asset.onDeinitialize(function()
     for _, act in ipairs(COLOR_ACTIONS) do
         openspace.action.removeAction(act.id)
     end
+    for _, act in ipairs(SCALE_MODE_ACTIONS) do
+        openspace.action.removeAction(act.id)
+    end
     for _, act in ipairs(STYLE_ACTIONS) do
         openspace.action.removeAction(act.id)
     end
@@ -735,7 +868,7 @@ end)
 
 asset.meta = {{
     Name = "Global Argo Fleet Cumulative Time-Slice Visualizer",
-    Description = [[Progressively fills the ocean with color-mapped Argo & BGC-Argo breadcrumbs with synchronized continuous vertical emphasis and GUI actions.]],
+    Description = [[Progressively fills the ocean with color-mapped Argo & BGC-Argo breadcrumbs (core, backscatter, PAR, irradiance, CDOM) with synchronized vertical emphasis and GUI actions.]],
     Author = "OpenSpace Team",
     URL = "https://www.openspaceproject.com"
 }}
@@ -879,11 +1012,11 @@ def main() -> None:
     log(f"  -> Total Vertices : {total_pts:,} across {len(slice_entries)} time slices")
     log(f"  -> Master Asset   : {master_path.resolve()}")
     log(f"  -> Time Span      : {slice_entries[0][2]} to {combined_df['datetime'].max().strftime('%Y-%m-%dT%H:%M:%S.00Z')}")
-    log("  -> GUI Actions    : /Argo Fleet/Color Variable, /Argo Fleet/Dot Appearance, /Argo Fleet/Vertical Emphasis")
+    log("  -> GUI Actions    : /Argo Fleet/Color Variable, /Argo Fleet/Color Scale Mode, /Argo Fleet/Dot Appearance, /Argo Fleet/Vertical Emphasis")
     log("  -> Available Color Quantities:")
     for key, label, vmin, vmax in SCALAR_SPECS:
         valid_pct = 100.0 * combined_df[key].notna().mean()
-        log(f"       * {key:<18} ({label}) [{vmin}..{vmax}] — {valid_pct:.1f}% active coverage")
+        log(f"       * {key:<22} ({label}) [{vmin}..{vmax}] — {valid_pct:.1f}% active coverage")
     log("=" * 72)
 
 
