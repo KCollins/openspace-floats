@@ -24,22 +24,18 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import json
 from pathlib import Path
 import ssl
+import sys
 import urllib.parse
 import urllib.request
 import numpy as np
 import pandas as pd
 
 try:
-    from tqdm import tqdm
+    from tqdm import tqdm as _tqdm
+    _HAS_TQDM = True
 except ImportError:
-    def tqdm(iterable, desc="", unit="it", leave=True):
-        items = list(iterable)
-        total = len(items)
-        for i, item in enumerate(items, 1):
-            print(f"\r{desc}: {i}/{total} {unit}", end="", flush=True)
-            yield item
-        if leave:
-            print(flush=True)
+    _tqdm = None
+    _HAS_TQDM = False
 
 # Exact WGS84 ellipsoid constants matching OpenSpace Earth GlobeBrowsing
 WGS84_A = 6378137.0                               # Semi-major axis (m)
@@ -52,28 +48,28 @@ ARGO_EPOCH = pd.Timestamp("1950-01-01T00:00:00Z")
 # Linear ranges are tuned for upper-ocean / surface-bloom visibility;
 # Log10_* variants expose full water-column dynamic range.
 SCALAR_SPECS = [
-    ("Velocity_cms",       "Velocity (cm/s)",                 0.0,    40.0),
-    ("Depth_m",            "Depth (m)",                       0.0,  2000.0),
-    ("Temperature_C",      "Temperature (C)",                -2.0,    28.0),
-    ("Salinity_PSU",       "Salinity (PSU)",                 33.0,    37.0),
-    ("Oxygen_umolkg",      "Dissolved Oxygen (umol/kg)",     50.0,   350.0),
-    ("Chlorophyll_mgm3",   "Chlorophyll-a (mg/m3)",           0.0,     2.5),
-    ("Log10_Chlorophyll",  "Log10 Chlorophyll-a (mg/m3)",    -2.0,     0.8),
-    ("Nitrate_umolkg",     "Nitrate (umol/kg)",               0.0,    35.0),
-    ("pH",                 "pH (Total)",                      7.6,     8.2),
-    ("BBP_Unified_m1",     "Backscatter Unified 700nm (1/m)", 0.0002,  0.0045),
-    ("Log10_BBP_Unified",  "Log10 Backscatter Unified (1/m)",-3.8,    -2.0),
-    ("BBP700_m1",          "Backscatter BBP700 (1/m)",        0.0002,  0.0045),
-    ("Log10_BBP700",       "Log10 Backscatter BBP700 (1/m)", -3.8,    -2.0),
-    ("BBP532_m1",          "Backscatter BBP532 (1/m)",        0.0003,  0.0060),
-    ("BBP470_m1",          "Backscatter BBP470 (1/m)",        0.0003,  0.0070),
-    ("PAR_umolm2s",        "PAR (umol photons/m2/s)",         0.0,   400.0),
-    ("Log10_PAR",          "Log10 PAR (umol photons/m2/s)",  -1.0,     3.2),
-    ("Irradiance490_Wm2nm","Downwelling Irrad 490nm (W/m2/nm)", 0.0,   0.50),
-    ("Log10_Irradiance490","Log10 Irrad 490nm (W/m2/nm)",    -3.5,     0.1),
-    ("Irradiance412_Wm2nm","Downwelling Irrad 412nm (W/m2/nm)", 0.0,   0.45),
-    ("Irradiance380_Wm2nm","Downwelling Irrad 380nm (W/m2/nm)", 0.0,   0.35),
-    ("CDOM_ppb",           "CDOM Fluorescence (ppb QSE)",     0.0,     5.0),
+    ("Velocity_cms",        "Velocity (cm/s)",                  0.0,    40.0),
+    ("Depth_m",             "Depth (m)",                        0.0,  2000.0),
+    ("Temperature_C",       "Temperature (C)",                 -2.0,    28.0),
+    ("Salinity_PSU",        "Salinity (PSU)",                  33.0,    37.0),
+    ("Oxygen_umolkg",       "Dissolved Oxygen (umol/kg)",      50.0,   350.0),
+    ("Chlorophyll_mgm3",    "Chlorophyll-a (mg/m3)",            0.0,     2.5),
+    ("Log10_Chlorophyll",   "Log10 Chlorophyll-a (mg/m3)",     -2.0,     0.8),
+    ("Nitrate_umolkg",      "Nitrate (umol/kg)",                0.0,    35.0),
+    ("pH",                  "pH (Total)",                       7.6,     8.2),
+    ("BBP_Unified_m1",      "Backscatter Unified 700nm (1/m)",  0.0002,  0.0045),
+    ("Log10_BBP_Unified",   "Log10 Backscatter Unified (1/m)", -3.8,    -2.0),
+    ("BBP700_m1",           "Backscatter BBP700 (1/m)",         0.0002,  0.0045),
+    ("Log10_BBP700",        "Log10 Backscatter BBP700 (1/m)",  -3.8,    -2.0),
+    ("BBP532_m1",           "Backscatter BBP532 (1/m)",         0.0003,  0.0060),
+    ("BBP470_m1",           "Backscatter BBP470 (1/m)",         0.0003,  0.0070),
+    ("PAR_umolm2s",         "PAR (umol photons/m2/s)",          0.0,   400.0),
+    ("Log10_PAR",           "Log10 PAR (umol photons/m2/s)",   -1.0,     3.2),
+    ("Irradiance490_Wm2nm", "Downwelling Irrad 490nm (W/m2/nm)", 0.0,   0.50),
+    ("Log10_Irradiance490", "Log10 Irrad 490nm (W/m2/nm)",     -3.5,     0.1),
+    ("Irradiance412_Wm2nm", "Downwelling Irrad 412nm (W/m2/nm)", 0.0,   0.45),
+    ("Irradiance380_Wm2nm", "Downwelling Irrad 380nm (W/m2/nm)", 0.0,   0.35),
+    ("CDOM_ppb",            "CDOM Fluorescence (ppb QSE)",      0.0,     5.0),
 ]
 
 SPROF_INTERP_COLS = [
@@ -96,7 +92,48 @@ SPROF_INTERP_COLS = [
 
 
 def log(msg: str) -> None:
-    print(msg, flush=True)
+    if _HAS_TQDM and _tqdm is not None:
+        _tqdm.write(msg)
+    else:
+        # Clear any active inline progress bar before printing a warning/log line
+        sys.stdout.write("\r\033[K" + msg + "\n")
+        sys.stdout.flush()
+
+
+def progress_iter(iterable, total: int, desc: str = "", unit: str = "float"):
+    """Visual console progress bar showing completed, total, and remaining counts."""
+    if _HAS_TQDM and _tqdm is not None:
+        yield from _tqdm(
+            iterable,
+            total=total,
+            desc=desc,
+            unit=unit,
+            dynamic_ncols=True,
+            bar_format="{desc}: |{bar:28}| {n_fmt}/{total_fmt} {unit}s ({percentage:3.0f}%) [{elapsed}<{remaining}]",
+        )
+        return
+
+    width = 28
+
+    def _render(done: int) -> None:
+        rem = max(0, total - done)
+        frac = (done / total) if total > 0 else 1.0
+        filled = int(round(width * frac))
+        bar = "█" * filled + "░" * (width - filled)
+        pct = frac * 100.0
+        sys.stdout.write(
+            f"\r\033[K{desc}: |{bar}| {done}/{total} {unit}s ({pct:3.0f}%, {rem} remaining)"
+        )
+        sys.stdout.flush()
+
+    _render(0)
+    completed = 0
+    for item in iterable:
+        yield item
+        completed += 1
+        _render(completed)
+    sys.stdout.write("\n")
+    sys.stdout.flush()
 
 
 def parse_wmo_inputs(floats_arg: str | None, input_file: Path | None) -> list[str]:
@@ -177,7 +214,7 @@ def _resolve_float_dac(wmo_id: str, timeout: int = 20) -> str:
     url = f"https://argovis-api.colorado.edu/argo?platform={urllib.parse.quote(wmo_id)}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "OpenSpaceFleetGen/2.5", "Accept": "application/json"},
+        headers={"User-Agent": "OpenSpaceFleetGen/2.6", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout, context=get_ssl_context()) as resp:
         profiles = json.loads(resp.read().decode("utf-8"))
@@ -221,7 +258,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
                 url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{nc_name}"
                 dest = data_dir / nc_name
                 try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.5"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.6"})
                     with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                         dest.write_bytes(resp.read())
                         traj_path = dest
@@ -240,7 +277,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
         for d in search_dacs:
             url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{wmo_id}_Sprof.nc"
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.5"})
+                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.6"})
                 with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                     sprof_cached.write_bytes(resp.read())
                     sprof_path = sprof_cached
@@ -951,7 +988,7 @@ def main() -> None:
             pool.submit(download_gdac_files, wmo, args.data_dir, args.refresh): wmo
             for wmo in wmo_list
         }
-        for fut in tqdm(as_completed(futures), desc="Downloading GDAC", unit="float"):
+        for fut in progress_iter(as_completed(futures), total=requested_count, desc="Downloading GDAC", unit="float"):
             wmo = futures[fut]
             try:
                 traj_p, sprof_p = fut.result()
@@ -962,7 +999,9 @@ def main() -> None:
 
     results: list[tuple[str, pd.DataFrame]] = []
     skipped_parse = 0
-    for wmo, traj_p, sprof_p in tqdm(downloaded_files, desc="Parsing NetCDF  ", unit="float"):
+    for wmo, traj_p, sprof_p in progress_iter(
+        downloaded_files, total=len(downloaded_files), desc="Parsing NetCDF  ", unit="float"
+    ):
         try:
             df = parse_and_project_float(
                 wmo,
