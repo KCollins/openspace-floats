@@ -13,10 +13,13 @@ visualizations from a list of Argo / BGC-Argo WMO IDs (--input floats.txt):
      transforms for optical/bloom dynamic range) onto active profile legs.
   4. Buckets points into chronological time slices (default: 30-day bins) and
      wraps each slice in OpenSpace's native SceneGraphNode `TimeFrameInterval`
-     (`Start = slice_start`, `End = "2099-01-01T00:00:00.00Z"`).
-  5. Registers one-click GUI Actions in OpenSpace (`/Argo Fleet/Color Variable`,
-     `/Argo Fleet/Color Scale Mode`, `/Argo Fleet/Dot Appearance`, and
-     `/Argo Fleet/Vertical Emphasis`) synced with GEBCO bathymetry.
+     (`Start = slice_start`, `End = "2099-01-01T00:00:00.00Z"`), with
+     `UseAdditiveBlending = false` at the Renderable root to prevent white
+     bloom clipping and dim translucent gray (`alpha = 0.25`) for NoData.
+  5. Creates an invisible single-point `Argo_Fleet_Controller` proxy node so
+     you can adjust any RenderablePointCloud slider in OpenSpace's Scene GUI
+     and click `/Argo Fleet/Sync/Sync All Slices to Controller` (or drive
+     `Scene.Argo_Slice_*` directly via MIDI-mapped `openspace.setPropertyValue`).
 """
 
 import argparse
@@ -95,7 +98,6 @@ def log(msg: str) -> None:
     if _HAS_TQDM and _tqdm is not None:
         _tqdm.write(msg)
     else:
-        # Clear any active inline progress bar before printing a warning/log line
         sys.stdout.write("\r\033[K" + msg + "\n")
         sys.stdout.flush()
 
@@ -214,7 +216,7 @@ def _resolve_float_dac(wmo_id: str, timeout: int = 20) -> str:
     url = f"https://argovis-api.colorado.edu/argo?platform={urllib.parse.quote(wmo_id)}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "OpenSpaceFleetGen/2.6", "Accept": "application/json"},
+        headers={"User-Agent": "OpenSpaceFleetGen/2.8", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout, context=get_ssl_context()) as resp:
         profiles = json.loads(resp.read().decode("utf-8"))
@@ -258,7 +260,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
                 url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{nc_name}"
                 dest = data_dir / nc_name
                 try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.6"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.8"})
                     with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                         dest.write_bytes(resp.read())
                         traj_path = dest
@@ -277,7 +279,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
         for d in search_dacs:
             url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{wmo_id}_Sprof.nc"
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.6"})
+                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.8"})
                 with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                     sprof_cached.write_bytes(resp.read())
                     sprof_path = sprof_cached
@@ -607,6 +609,23 @@ def write_colormap_file(output_dir: Path) -> Path:
     return cmap_path
 
 
+def write_controller_proxy_csv(output_dir: Path) -> Path:
+    """
+    Write a tiny single-point CSV at Earth's center (0, 0, 0) for the invisible
+    `Argo_Fleet_Controller` SceneGraphNode so it exposes all native
+    RenderablePointCloud sliders without rendering any extra dot on screen.
+    """
+    export_cols = ["X", "Y", "Z", "wmo_id", "cycle"] + [spec[0] for spec in SCALAR_SPECS]
+    row = {c: 0.0 for c in export_cols}
+    row["wmo_id"] = "0000000"
+    row["cycle"] = 1
+    for col_key, _, vmin, vmax in SCALAR_SPECS:
+        row[col_key] = 0.5 * (vmin + vmax)
+    proxy_path = output_dir / "argo_controller_proxy.csv"
+    pd.DataFrame([row])[export_cols].to_csv(proxy_path, index=False, float_format="%.6g")
+    return proxy_path
+
+
 def write_time_slice_csvs(
     slices_dir: Path,
     combined_df: pd.DataFrame,
@@ -643,22 +662,28 @@ def write_time_slice_csvs(
 def write_fleet_master_asset(
     output_dir: Path,
     cmap_filename: str,
+    proxy_filename: str,
     vertical_emphasis: float,
     end_horizon_iso: str = "2099-01-01T00:00:00.00Z",
     ocean_asset_path: str | None = "scene/solarsystem/planets/earth/ocean/ocean_earth",
 ) -> Path:
     """
-    Create Argo_Fleet_Master.asset using OpenSpace's native SceneGraphNode
-    TimeFrameInterval on chronological RenderablePointCloud slices + self-contained
-    GUI Actions (/Argo Fleet/Color Variable, /Argo Fleet/Color Scale Mode,
-    /Argo Fleet/Dot Appearance, and /Argo Fleet/Vertical Emphasis).
+    Create Argo_Fleet_Master.asset with:
+      - `UseAdditiveBlending = false` at the Renderable root (eliminates white
+        additive saturation when tracks overlap)
+      - Dim translucent gray `NoDataColor` (`{0.38, 0.40, 0.44, 0.25}`)
+      - Invisible single-point `Argo_Fleet_Controller` SceneGraphNode exposing all
+        native RenderablePointCloud sliders (ValueRange, Parameter, ScaleFactor,
+        ScaleExponent, Opacity) + one-click `/Argo Fleet/Sync/Sync All Slices to Controller`
+      - Wildcard `Scene.Argo_Slice_*` layout compatible with direct MIDI slider
+        mapping (`openspace.setPropertyValue(...)`).
     """
     ocean_req = f'local oceanBathymetry = asset.require("{ocean_asset_path}")\n' if ocean_asset_path else ""
     ocean_exp = 'asset.export("oceanBathymetry", oceanBathymetry)\n' if ocean_asset_path else ""
 
     param_opts_lines = []
     for col_key, _, vmin, vmax in SCALAR_SPECS:
-        param_opts_lines.append(f'                            {{ Key = "{col_key}", Range = {{ {vmin}, {vmax} }} }},')
+        param_opts_lines.append(f'                        {{ Key = "{col_key}", Range = {{ {vmin}, {vmax} }} }},')
     param_opts_block = "\n".join(param_opts_lines)
 
     master_lua = f"""local earthTransforms = asset.require("scene/solarsystem/planets/earth/globe")
@@ -666,8 +691,50 @@ def write_fleet_master_asset(
 local BATHYMETRY_MULT_PROP = "Scene.Earth.Renderable.Layers.HeightLayers.GEBCO_2026_Bathymetry_DEM.Settings.Multiplier"
 local BAKED_EMPHASIS = {vertical_emphasis:.6f}
 local COLORMAP_FILE = asset.resource("./{cmap_filename}")
+local PROXY_CSV_FILE = asset.resource("./{proxy_filename}")
 local END_HORIZON = "{end_horizon_iso}"
 local BASE_SLICES_DIR = asset.resource("./slices")
+
+local SHARED_PARAM_OPTIONS = {{
+{param_opts_block}
+}}
+
+-- Invisible 1-point controller node at Earth center: adjust any slider here
+-- (with Property Visibility = Everything), then click "Sync All Slices to Controller".
+local controllerNode = {{
+    Identifier = "Argo_Fleet_Controller",
+    Parent = earthTransforms.Earth.Identifier,
+    Renderable = {{
+        Type = "RenderablePointCloud",
+        File = PROXY_CSV_FILE,
+        UseCaching = false,
+        UseAdditiveBlending = false,
+        DataMapping = {{
+            X = "X",
+            Y = "Y",
+            Z = "Z"
+        }},
+        Coloring = {{
+            ColorMapping = {{
+                File = COLORMAP_FILE,
+                ParameterOptions = SHARED_PARAM_OPTIONS,
+                NoDataColor = {{ 0.38, 0.40, 0.44, 0.25 }},
+                BelowRangeColor = {{ 0.18995, 0.07176, 0.23217, 0.85 }},
+                AboveRangeColor = {{ 0.47960, 0.01583, 0.01055, 0.95 }}
+            }}
+        }},
+        SizeSettings = {{
+            ScaleExponent = 3.8,
+            ScaleFactor = 2.0
+        }},
+        Opacity = 0.0
+    }},
+    GUI = {{
+        Name = "Argo Fleet Master Controller (Adjust & Sync)",
+        Path = "/Float Tracks/Global Argo Fleet",
+        Focusable = false
+    }}
+}}
 
 -- Auto-discover all generated CSV slices in ./slices/
 local sliceFiles = openspace.walkDirectoryFiles(BASE_SLICES_DIR, false, true) or {{}}
@@ -692,26 +759,26 @@ for i, filepath in ipairs(sliceFiles) do
                 Type = "RenderablePointCloud",
                 File = filepath,
                 UseCaching = false,
+                UseAdditiveBlending = false,
                 DataMapping = {{
                     X = "X",
                     Y = "Y",
                     Z = "Z"
                 }},
                 Coloring = {{
-                    UseAdditiveBlending = false,
                     ColorMapping = {{
                         File = COLORMAP_FILE,
-                        ParameterOptions = {{
-{param_opts_block}
-                        }},
-                        NoDataColor = {{ 0.38, 0.40, 0.44, 0.35 }}
+                        ParameterOptions = SHARED_PARAM_OPTIONS,
+                        NoDataColor = {{ 0.38, 0.40, 0.44, 0.25 }},
+                        BelowRangeColor = {{ 0.18995, 0.07176, 0.23217, 0.85 }},
+                        AboveRangeColor = {{ 0.47960, 0.01583, 0.01055, 0.95 }}
                     }}
                 }},
                 SizeSettings = {{
                     ScaleExponent = 3.8,
                     ScaleFactor = 2.0
                 }},
-                Opacity = 0.75
+                Opacity = 0.80
             }},
             GUI = {{
                 Name = sliceId,
@@ -721,6 +788,44 @@ for i, filepath in ipairs(sliceFiles) do
         }}
     end
 end
+
+local SYNC_FROM_CONTROLLER_CMD = [[
+    local ctrl = "Scene.Argo_Fleet_Controller.Renderable"
+    local target = "Scene.Argo_Slice_*.Renderable"
+
+    local function copyProp(subpath)
+        if openspace.hasProperty(ctrl .. subpath) then
+            local val = openspace.propertyValue(ctrl .. subpath)
+            if val ~= nil then
+                openspace.setPropertyValue(target .. subpath, val)
+            end
+        end
+    end
+
+    -- 1. Sync Colormap Parameter first (so it doesn't overwrite ValueRange afterward)
+    copyProp(".Coloring.ColorMapping.Parameter")
+    copyProp(".Coloring.ColorMapping.ColorParameter")
+    copyProp(".ColorMapping.Parameter")
+
+    -- 2. Sync ValueRange (Min/Max), NoData/Out-of-Range Colors, Size, Blending, Opacity
+    copyProp(".Coloring.ColorMapping.ValueRange")
+    copyProp(".ColorMapping.ValueRange")
+    copyProp(".Coloring.ColorMapping.NoDataColor")
+    copyProp(".Coloring.ColorMapping.BelowRangeColor")
+    copyProp(".Coloring.ColorMapping.AboveRangeColor")
+    copyProp(".SizeSettings.ScaleFactor")
+    copyProp(".SizeSettings.ScaleExponent")
+    copyProp(".ScaleFactor")
+    copyProp(".UseAdditiveBlending")
+
+    -- Only push Opacity if user raised the controller above 0.0 (otherwise keep 0.80)
+    if openspace.hasProperty(ctrl .. ".Opacity") then
+        local op = tonumber(openspace.propertyValue(ctrl .. ".Opacity"))
+        if op and op > 0.001 then
+            openspace.setPropertyValue(target .. ".Opacity", op)
+        end
+    end
+]]
 
 local SYNC_BATHYMAP_CMD = string.format([[
     local bathyProp = %q
@@ -772,18 +877,29 @@ local SCALE_MODE_ACTIONS = {{
 
 local STYLE_ACTIONS = {{
     {{ id = "argo.style.subtle",   name = "Dots: Subtle (High Density)", opacity = 0.45, scale = 1.4 }},
-    {{ id = "argo.style.standard", name = "Dots: Standard",              opacity = 0.75, scale = 2.0 }},
+    {{ id = "argo.style.standard", name = "Dots: Standard",              opacity = 0.80, scale = 2.0 }},
     {{ id = "argo.style.bold",     name = "Dots: Bold (Overview)",       opacity = 0.95, scale = 2.8 }},
 }}
 
 asset.onInitialize(function()
+    openspace.addSceneGraphNode(controllerNode)
     for _, node in ipairs(sliceNodes) do
         openspace.addSceneGraphNode(node)
     end
 
-    local sampleId = (#sliceNodes > 0) and sliceNodes[1].Identifier or "Argo_Slice_0000"
+    local sampleId = (#sliceNodes > 0) and sliceNodes[1].Identifier or "Argo_Fleet_Controller"
 
-    -- 1. Color Variable Actions
+    -- 0. Controller Sync Action
+    openspace.action.registerAction({{
+        Identifier = "argo.sync_from_controller",
+        Name = "Sync All Slices to Controller Settings",
+        Command = SYNC_FROM_CONTROLLER_CMD,
+        Documentation = "Copies ColorMapping Parameter, ValueRange, Dot Size, Blending, and Opacity from Argo_Fleet_Controller to all Argo_Slice_* nodes.",
+        GuiPath = "/Argo Fleet/Sync",
+        IsLocal = true
+    }})
+
+    -- 1. Color Variable Actions (updates both Controller and all Slices)
     for _, act in ipairs(COLOR_ACTIONS) do
         local cmd = string.format([[
             local suffixes = {{
@@ -794,18 +910,19 @@ asset.onInitialize(function()
             }}
             for _, s in ipairs(suffixes) do
                 if openspace.hasProperty("Scene.%s" .. s) then
+                    openspace.setPropertyValue("Scene.Argo_Fleet_Controller" .. s, "%s")
                     openspace.setPropertyValue("Scene.Argo_Slice_*" .. s, "%s")
                     return
                 end
             end
             openspace.printError("No ColorMapping parameter property found on Scene.%s")
-        ]], sampleId, act.param, sampleId)
+        ]], sampleId, act.param, act.param, sampleId)
 
         openspace.action.registerAction({{
             Identifier = act.id,
             Name = act.name,
             Command = cmd,
-            Documentation = "Switch color mapping parameter across all Argo time slices.",
+            Documentation = "Switch color mapping parameter across controller and all Argo time slices.",
             GuiPath = "/Argo Fleet/Color Variable",
             IsLocal = true
         }})
@@ -822,12 +939,13 @@ asset.onInitialize(function()
             }}
             for _, s in ipairs(suffixes) do
                 if openspace.hasProperty("Scene.%s" .. s) then
+                    openspace.setPropertyValue("Scene.Argo_Fleet_Controller" .. s, "%s")
                     openspace.setPropertyValue("Scene.Argo_Slice_*" .. s, "%s")
                     return
                 end
             end
             openspace.printError("No ColorMapping parameter property found on Scene.%s")
-        ]], sampleId, act.param, sampleId)
+        ]], sampleId, act.param, act.param, sampleId)
 
         openspace.action.registerAction({{
             Identifier = act.id,
@@ -844,18 +962,19 @@ asset.onInitialize(function()
         local styleCmd = string.format([[
             openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.Opacity", %.2f)
             local scaleSuffixes = {{
+                ".Renderable.SizeSettings.ScaleFactor",
                 ".Renderable.ScaleFactor",
                 ".Renderable.PointSize",
-                ".Renderable.SizeSettings.ScaleFactor",
                 ".Renderable.Size"
             }}
             for _, s in ipairs(scaleSuffixes) do
                 if openspace.hasProperty("Scene.%s" .. s) then
+                    openspace.setPropertyValue("Scene.Argo_Fleet_Controller" .. s, %.2f)
                     openspace.setPropertyValue("Scene.Argo_Slice_*" .. s, %.2f)
                     break
                 end
             end
-        ]], act.opacity, sampleId, act.scale)
+        ]], act.opacity, sampleId, act.scale, act.scale)
 
         openspace.action.registerAction({{
             Identifier = act.id,
@@ -886,6 +1005,7 @@ asset.onDeinitialize(function()
     if openspace.hasProperty(BATHYMETRY_MULT_PROP) then
         openspace.setPropertyValueSingle(BATHYMETRY_MULT_PROP, 1.0)
     end
+    openspace.action.removeAction("argo.sync_from_controller")
     for _, act in ipairs(COLOR_ACTIONS) do
         openspace.action.removeAction(act.id)
     end
@@ -899,13 +1019,15 @@ asset.onDeinitialize(function()
     for i = #sliceNodes, 1, -1 do
         openspace.removeSceneGraphNode(sliceNodes[i])
     end
+    openspace.removeSceneGraphNode(controllerNode)
 end)
 
-{ocean_exp}asset.export("sliceNodes", sliceNodes)
+{ocean_exp}asset.export("controllerNode", controllerNode)
+asset.export("sliceNodes", sliceNodes)
 
 asset.meta = {{
     Name = "Global Argo Fleet Cumulative Time-Slice Visualizer",
-    Description = [[Progressively fills the ocean with color-mapped Argo & BGC-Argo breadcrumbs (core, backscatter, PAR, irradiance, CDOM) with synchronized vertical emphasis and GUI actions.]],
+    Description = [[Progressively fills the ocean with color-mapped Argo & BGC-Argo breadcrumbs (core, backscatter, PAR, irradiance, CDOM) with a Master Controller node, MIDI-mappable wildcard properties, and synchronized vertical emphasis.]],
     Author = "OpenSpace Team",
     URL = "https://www.openspaceproject.com"
 }}
@@ -977,7 +1099,7 @@ def main() -> None:
     args.output_dir.mkdir(parents=True, exist_ok=True)
 
     log("=" * 72)
-    log("OpenSpace v0.22.0 Global Argo Fleet Visualizer (TimeFrame Slices + GUI Actions)")
+    log("OpenSpace v0.22.0 Global Argo Fleet Visualizer (Controller + MIDI Wildcards)")
     log(f"Floats Requested: {requested_count} | Emphasis: {args.vertical_emphasis}x | Slice Bin: {args.slice_days} days")
     log("=" * 72)
 
@@ -1032,11 +1154,13 @@ def main() -> None:
         slice_days=args.slice_days,
     )
 
-    # 2. Write Colormap & Master Asset (with auto-discovery + GUI Actions)
+    # 2. Write Colormap, Controller Proxy CSV & Master Asset
     cmap_path = write_colormap_file(args.output_dir)
+    proxy_path = write_controller_proxy_csv(args.output_dir)
     master_path = write_fleet_master_asset(
         args.output_dir,
         cmap_filename=cmap_path.name,
+        proxy_filename=proxy_path.name,
         vertical_emphasis=args.vertical_emphasis,
         ocean_asset_path=ocean_asset,
     )
@@ -1051,7 +1175,10 @@ def main() -> None:
     log(f"  -> Total Vertices : {total_pts:,} across {len(slice_entries)} time slices")
     log(f"  -> Master Asset   : {master_path.resolve()}")
     log(f"  -> Time Span      : {slice_entries[0][2]} to {combined_df['datetime'].max().strftime('%Y-%m-%dT%H:%M:%S.00Z')}")
-    log("  -> GUI Actions    : /Argo Fleet/Color Variable, /Argo Fleet/Color Scale Mode, /Argo Fleet/Dot Appearance, /Argo Fleet/Vertical Emphasis")
+    log("  -> GUI Actions    : /Argo Fleet/Sync, /Argo Fleet/Color Variable, /Argo Fleet/Color Scale Mode, /Argo Fleet/Dot Appearance, /Argo Fleet/Vertical Emphasis")
+    log("  -> MIDI Wildcards : Scene.Argo_Slice_*.Renderable.SizeSettings.ScaleFactor")
+    log("                      Scene.Argo_Slice_*.Renderable.Opacity")
+    log("                      Scene.Argo_Slice_*.Renderable.Coloring.ColorMapping.ValueRange")
     log("  -> Available Color Quantities:")
     for key, label, vmin, vmax in SCALAR_SPECS:
         valid_pct = 100.0 * combined_df[key].notna().mean()
