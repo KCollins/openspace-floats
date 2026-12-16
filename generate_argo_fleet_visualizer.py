@@ -216,7 +216,7 @@ def _resolve_float_dac(wmo_id: str, timeout: int = 20) -> str:
     url = f"https://argovis-api.colorado.edu/argo?platform={urllib.parse.quote(wmo_id)}"
     req = urllib.request.Request(
         url,
-        headers={"User-Agent": "OpenSpaceFleetGen/2.8", "Accept": "application/json"},
+        headers={"User-Agent": "OpenSpaceFleetGen/2.9", "Accept": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=timeout, context=get_ssl_context()) as resp:
         profiles = json.loads(resp.read().decode("utf-8"))
@@ -260,7 +260,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
                 url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{nc_name}"
                 dest = data_dir / nc_name
                 try:
-                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.8"})
+                    req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.9"})
                     with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                         dest.write_bytes(resp.read())
                         traj_path = dest
@@ -279,7 +279,7 @@ def download_gdac_files(wmo_id: str, data_dir: Path, refresh: bool = False) -> t
         for d in search_dacs:
             url = f"https://data-argo.ifremer.fr/dac/{d}/{wmo_id}/{wmo_id}_Sprof.nc"
             try:
-                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.8"})
+                req = urllib.request.Request(url, headers={"User-Agent": "OpenSpaceFleetGen/2.9"})
                 with urllib.request.urlopen(req, timeout=45, context=ctx) as resp:
                     sprof_cached.write_bytes(resp.read())
                     sprof_path = sprof_cached
@@ -671,7 +671,8 @@ def write_fleet_master_asset(
     Create Argo_Fleet_Master.asset with:
       - `UseAdditiveBlending = false` at the Renderable root (eliminates white
         additive saturation when tracks overlap)
-      - Dim translucent gray `NoDataColor` (`{0.38, 0.40, 0.44, 0.25}`)
+      - Dim translucent gray `NoDataColor` (`{0.38, 0.40, 0.44, 0.25}`) +
+        one-click toggle action (`argo.nodata.toggle`) to hide/show NoData dots
       - Invisible single-point `Argo_Fleet_Controller` SceneGraphNode exposing all
         native RenderablePointCloud sliders (ValueRange, Parameter, ScaleFactor,
         ScaleExponent, Opacity) + one-click `/Argo Fleet/Sync/Sync All Slices to Controller`
@@ -986,6 +987,23 @@ asset.onInitialize(function()
         }})
     end
 
+    -- 3b. Toggle Unmeasured (NoData) Parking-Drift Points
+    openspace.action.registerAction({{
+        Identifier = "argo.nodata.toggle",
+        Name = "Toggle Unmeasured (NoData) Points",
+        Command = [[
+            local prop = "Scene.Argo_Fleet_Controller.Renderable.Coloring.ColorMapping.NoDataColor"
+            local cur = openspace.propertyValue(prop)
+            local nextAlpha = (cur and cur[4] and cur[4] > 0.01) and 0.0 or 0.25
+            local rgba = {{ 0.38, 0.40, 0.44, nextAlpha }}
+            openspace.setPropertyValue(prop, rgba)
+            openspace.setPropertyValue("Scene.Argo_Slice_*.Renderable.Coloring.ColorMapping.NoDataColor", rgba)
+        ]],
+        Documentation = "Show or hide unmeasured parking-drift points (NoDataColor alpha 0.25 vs 0.0).",
+        GuiPath = "/Argo Fleet/Dot Appearance",
+        IsLocal = true
+    }})
+
     -- 4. Sync Vertical Emphasis Action (reads GEBCO bathymap slider directly)
     openspace.action.registerAction({{
         Identifier = "argo.emphasis.sync_to_bathymap",
@@ -1015,6 +1033,7 @@ asset.onDeinitialize(function()
     for _, act in ipairs(STYLE_ACTIONS) do
         openspace.action.removeAction(act.id)
     end
+    openspace.action.removeAction("argo.nodata.toggle")
     openspace.action.removeAction("argo.emphasis.sync_to_bathymap")
     for i = #sliceNodes, 1, -1 do
         openspace.removeSceneGraphNode(sliceNodes[i])
@@ -1179,6 +1198,7 @@ def main() -> None:
     log("  -> MIDI Wildcards : Scene.Argo_Slice_*.Renderable.SizeSettings.ScaleFactor")
     log("                      Scene.Argo_Slice_*.Renderable.Opacity")
     log("                      Scene.Argo_Slice_*.Renderable.Coloring.ColorMapping.ValueRange")
+    log("                      Scene.Argo_Slice_*.Renderable.Coloring.ColorMapping.NoDataColor")
     log("  -> Available Color Quantities:")
     for key, label, vmin, vmax in SCALAR_SPECS:
         valid_pct = 100.0 * combined_df[key].notna().mean()
